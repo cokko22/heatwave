@@ -12,13 +12,35 @@ endorsed or supported by the game's developer or publisher.
 newest package from this page, checks it, installs it and makes a shortcut. Start it again to update: saves,
 settings and compiled shaders stay.
 
-## What it adds
+## What is different from the other builds
 
-- A launcher (`launcher/`): graphics profile, resolution, upscaler, frame generation, folders, and a button that compiles the shaders ahead
-- Frame generation: XeSS (through OptiScaler), FSR, MVFG, and DLSS where its files are present
-- A performance panel (F9) and a settings menu (F10)
-- Resizable BAR on AMD cards under Windows 10, by the driver's own per-game setting
-- Less processor and card work in each frame, and a steadier pace
+Heatwave started from larp v1.2.3-amd (gamingwithhomie) in December 2026. Some 300 changes went in since: fixes taken over from larp, VODKA, vodka-rdna, iceboerg's larp-amd and funk-larp, and work of its own. The aim is narrower than theirs: a steady picture on an 8 GB AMD card, with a Ryzen 7 5700X3D and a Radeon RX 6650 XT as the test PC.
+
+**New in Heatwave**
+
+- **A launcher and a setup program.** No .cmd files or .ini files to edit: profile, resolution, upscaler, frame generation and folders are picked in a window, and shaders can be compiled with the game closed.
+- **XeSS frame generation** through OptiScaler, as a choice in the launcher. OptiScaler is loaded only while it is picked, so FSR 4 runs untouched otherwise.
+- **Resizable BAR on Windows 10** for AMD cards. Direct3D offers it to programs only from Windows 11 24H2 on; Heatwave uses the AMD driver's own per-game way. On the test PC the card read upload memory at 75 to 100 GB/s in place of 14.
+- **Shorter shaders on AMD cards.** The translator writes less code for the same result: the console's own instructions where the card has them, wave sizes as on the console, no needless loops. The changes were held against 270 of the game's real programs.
+- **Shader compiling that takes about 15 minutes** on the test PC, and starts after it that skip what was already checked.
+- **Steadier frames.** The game's threads run in the console's order, waits end on time, the card's clock is kept from sinking between frames, and logs and saves are written beside the game's threads.
+- **Ray tracing that does less.** A structure asked for again with the same geometry is not built again, and builds share their barriers.
+- **Card memory that fits 8 GB.** Shadow maps share memory, heaps are smaller and are emptied when the card fills up, and texture detail follows the room that is left.
+- **A new F9 panel** with frame times, lows, card, processor and memory, and a plainer F10 menu.
+
+**Taken over from the other projects and on by default**
+
+- From VODKA: the game's compute work on a queue of its own (Series S profile), command lists recorded on threads beside the game's, exact mesh shader counts, sound work beside the game's mixer, and many shader fixes (shadows, water, hair, fog, road surfaces)
+- From iceboerg's larp-amd: textures moved into the card's memory without stopping the frame
+- From larp: ray tracing, streaming and denoiser fixes made after v1.2.3
+
+**Left out or different on purpose**
+
+- Depth of field, vignettes, heat haze and the dark screen edges are off. The console has them.
+- DLSS works only if you add NVIDIA's files yourself. DittoSR is not in the package.
+- Windows only. NVIDIA and Intel cards are untested: on those, larp or VODKA are the safer choice.
+
+No side-by-side speed test against the current versions of the other projects has been made, so no "x % faster" here.
 
 ## Playing
 
@@ -45,6 +67,13 @@ Rust (the toolchain in `rust-toolchain.toml`), Visual Studio's C++ build tools a
 ```
 
 `package/make.sh` puts the package together.
+
+## Open source
+
+All of Heatwave's own code is here: the program, the launcher, the setup program and the scripts that pack them. The
+package also carries files of others that exist only as binaries, passed on unmodified: AMD's FSR, Intel's XeSS, and
+Microsoft's Direct3D and C++ runtimes. Without FSR and XeSS the program still builds and runs, with the game's own
+upscaler. `package/licenses/THIRD-PARTY.txt` lists each file.
 
 ## Credits
 
