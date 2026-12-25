@@ -1,23 +1,22 @@
 #!/bin/bash
-# Puts the package together: package/make.sh <folder to make> <folder with AMD's, Microsoft's and OptiScaler's files>
+# Puts the package together: package/make.sh <folder to make> <folder made by package/third-party.sh>
+# After package/build.sh.
 # The program comes from target/x86_64-pc-windows-msvc/play, the launcher from launcher/. No zip is left if a check fails.
 set -e
 cd "$(dirname "$0")/.."
-out=$1; bin=$2/Larp/bin; opti=$2/optiscaler-removed-2026-12-25
+out=$1; others=$2
+(cd "$others" && sha256sum --quiet -c "$OLDPWD/package/third-party.sha256")
 [ -n "$out" ] && [ ! -e "$out" ] || { echo "the folder to make must not be there yet: $out"; exit 1; }
 H="$out/Heatwave"; mkdir -p "$H/bin"/{D3D12,fsr,dlss,optiscaler} "$H/licenses" "$H/mods"
 cp package/{README.txt,options.ini,controls.example.ini,configure.cmd,series-s.cmd,series-x.cmd} "$H/"
 cp package/bin/{launch,configure}.ps1 "$H/bin/"
 cp launcher/Heatwave.exe "$H/"
 cp target/x86_64-pc-windows-msvc/play/larp.exe "$H/bin/"
-cp "$bin"/{msvcp140,vcruntime140,vcruntime140_1}.dll "$H/bin/"
-cp "$bin/D3D12/D3D12Core.dll" "$H/bin/D3D12/"
-cp "$bin"/fsr/*.dll "$H/bin/fsr/"
-cp -r "$bin/shader-replace-55" "$H/bin/shader-replace"
-cp "$opti/dxgi.dll" "$H/bin/optiscaler/OptiScaler.dll"
-cp "$opti"/{libxess,libxess_fg,libxell,fakenvapi}.dll "$H/bin/optiscaler/"
-cp package/bin/OptiScaler.ini "$H/bin/optiscaler/"
-sed 's/^enable_logs=1/enable_logs=0/' "$opti/fakenvapi.ini" > "$H/bin/optiscaler/fakenvapi.ini"
+cut -c67- package/third-party.sha256 | while read -r f; do mkdir -p "$(dirname "$H/$f")"; cp "$others/$f" "$H/$f"; done
+cp -r target/shader-replace "$H/bin/shader-replace"
+# (Three replacements that are in the source are not used: reflections flickered with them.)
+while read -r h; do rm "$H/bin/shader-replace/$h".*; done < package/left-out.txt
+cp package/bin/OptiScaler.ini package/bin/fakenvapi.ini "$H/bin/optiscaler/"
 printf 'NVIDIA'"'"'s nvngx_dlss.dll and nvngx_dlssg.dll go here, if you have them. See README.txt.\r\n' > "$H/bin/dlss/put-dlss-here.txt"
 cp package/licenses/* "$H/licenses/"
 cp LICENSE "$H/licenses/Heatwave-GPL-3.0.txt"

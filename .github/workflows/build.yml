@@ -1,0 +1,94 @@
+# Builds the release from the source in this repository, in the open: every step is in the log.
+#
+# A push to main builds and keeps the result with the run for a while. A tag "v..." also makes a draft release.
+# The files are stamped with where they come from. To check a download:
+#   gh attestation verify HeatwaveSetup.exe --repo cokko22/heatwave
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore: ['**.md', 'docs/**', '.github/ISSUE_TEMPLATE/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write      # the stamp
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The files as they are in the repository: the shader cache's name is made from the sources' bytes.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the program, the shaders, the launcher and the setup program
+        run: package/build.sh
+
+      - name: Compare the shaders with the ones tested in the game
+        run: |
+          cd target/shader-replace
+          if sha256sum --quiet -c ../../package/shaders.sha256; then echo "all $(wc -l < ../../package/shaders.sha256) files are the same"
+          else echo "::warning::some shaders differ from the ones tested in the game (package/shaders.sha256)"; fi
+
+      - name: Fetch AMD's, Intel's, Microsoft's and OptiScaler's files, by checksum
+        run: package/third-party.sh "$RUNNER_TEMP/others"
+
+      - name: Put the package together
+        run: |
+          package/make.sh out "$RUNNER_TEMP/others"
+          mkdir release
+          mv out/Heatwave-windows.zip out/Heatwave-windows.zip.sha256 out/HeatwaveSetup.exe release/
+          cd release
+          sha256sum *
+
+      - name: Try the package
+        run: |
+          release/HeatwaveSetup.exe --quiet --from release/Heatwave-windows.zip --to try || { cat try.setup-error.txt; exit 1; }
+          try/bin/larp.exe --help | head -5
+
+      - name: Stamp the files
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: heatwave
+          path: release
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write      # the draft release
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: heatwave
+          path: release
+      - name: Make a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          (cd release && sha256sum -c Heatwave-windows.zip.sha256)
+          gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes --title "Heatwave $TAG"

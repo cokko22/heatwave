@@ -60,13 +60,17 @@ larp and still speak of its own package.)
 
 Rust (the toolchain in `rust-toolchain.toml`), Visual Studio's C++ build tools and the Windows SDK.
 
-```powershell
-.\build-play.cmd
-.\launcher\build.cmd
-.\setup\build.cmd
+In Git Bash (with Python on the path):
+
+```bash
+package/build.sh                       # the program, its shaders, the launcher, the setup program
+package/third-party.sh others          # AMD's, Intel's, Microsoft's and OptiScaler's files, by checksum
+package/make.sh out others             # the zip and the setup program
 ```
 
-`package/make.sh` puts the package together.
+GitHub does the same for every change: [the builds and their logs](https://github.com/cokko22/heatwave/actions). Releases
+from the next one on are made there and carry a stamp that says which source they were built from. To check one, with
+[GitHub's command line](https://cli.github.com): `gh attestation verify HeatwaveSetup.exe --repo cokko22/heatwave`
 
 ## Open source
 
