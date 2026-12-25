@@ -93,8 +93,8 @@ if (Test-Path -LiteralPath (Join-Path $here 'mods\VarIableWeather.dll')) { $env:
 # Variable rate shading: the title's per-draw rates go to the card (needs vrs_enabled = on in settings.ini).
 $env:LARP_VRS = '0'
 # Textures under the upscaler: the game sharpens them by a whole level more than the picture can show, which shimmers;
-# auto eases that, '0' leaves it as on the console.
-$env:LARP_TEXTURE_BIAS = 'auto'
+# 'auto' eases that by about half a level (softer), '0' leaves it as on the console.
+$env:LARP_TEXTURE_BIAS = '0'
 # Discarded pixels of leaves, fences, hair and glass go on with their neighbours, as on the console: texture detail
 # at their edges is right. '0': the simpler form (one long shader rebuild at the next start; no breakable-glass pass).
 $env:LARP_KILLS_GO_ON = '1'
@@ -139,6 +139,11 @@ $env:LARP_DEFER_LISTS = '1'  # the game's recording threads only write their cal
 $env:LARP_SCRATCH_ON_CARD = '1'  # list scratch in VRAM, copied up per list (no GPU upload heap on Windows 10)
 $env:LARP_EVEN_PACING = '1'  # frames never start early to catch up: steadier frame-to-frame times
 # $env:LARP_VRAM_DEFRAG = '0'  # sky-squares check (2026-12-17 run had it off; VRAM went 0.2-0.8 GB past budget): '0' turns the VRAM defragmentation off
+# The driver compiles again in the background for minutes after a start: on two processors, not on all.
+$env:LARP_BACKGROUND_QUIET = '1'
+# Still to be measured on the test PC: the game's recording threads first in line; a core each for the frame's threads.
+# $env:LARP_OPT_RECORD_PRIORITY = '1'
+# $env:LARP_CORES = 'pairs'
 $env:LARP_STAND_STACKS = '0'  # never stop every thread to look at a long call: that froze the game for 3.8 s (2026-12-24)
 # (measuring run only: it takes time from frames that are late already) $env:LARP_CARD_SAMPLES = 'dips'  # where the card's time goes, measured only while frames run late (for the log)
 $env:LARP_CLOCK_KEEPER = 'always'  # the card's clock held up at all times (the 37th build's gaps-only way let it sag)

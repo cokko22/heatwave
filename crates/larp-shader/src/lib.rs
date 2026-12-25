@@ -99,6 +99,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_DARK_EDGES",
     "LARP_DEFER_DISCARDS",
     "LARP_DEPTH_OF_FIELD",
+    "LARP_HEAP_NONUNIFORM",
     "LARP_HEAP_ALIKE",
     "LARP_HEAP_FIRST_LANE",
     "LARP_HEAT_HAZE",
@@ -137,3 +138,22 @@ pub const SWITCHES: &[&str] = &[
     "LARP_UNIFORM_FIRST_LANE",
     "LARP_VIGNETTE",
 ];
+
+/// The tests' program asks for the D3D12 in `D3D12` folder beside it, as `larp.exe` does (`agility.rs`): Windows 10's
+/// own is too old for the tests that need a device. Without that folder they get Windows' own.
+#[cfg(test)]
+mod agility_for_tests {
+    #[repr(transparent)]
+    pub struct Path(*const u8);
+    // SAFETY: it points to a constant.
+    unsafe impl Sync for Path {}
+    #[unsafe(no_mangle)]
+    #[used]
+    pub static D3D12SDKVersion: u32 = 620;
+    #[unsafe(no_mangle)]
+    #[used]
+    pub static D3D12SDKPath: Path = Path(c".\\D3D12\\".as_ptr().cast());
+    #[unsafe(link_section = ".drectve")]
+    #[used]
+    static EXPORTS: [u8; 57] = *b" /EXPORT:D3D12SDKVersion,DATA /EXPORT:D3D12SDKPath,DATA  ";
+}

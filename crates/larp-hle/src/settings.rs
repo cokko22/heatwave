@@ -86,6 +86,11 @@ impl Opt {
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
                 When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
             }
+            When::Reset
+                if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && larp_gpu::dlss::waits_for_start() =>
+            {
+                When::Start(LOSES_THE_DEVICE)
+            }
             w => w,
         }
     }
@@ -877,6 +882,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
         }
     }
 }
+
+/// Why an upscaler change waits for the next start on AMD cards (`larp_gpu::dlss::waits_for_start`).
+const LOSES_THE_DEVICE: &str = "changing it while playing can lose the graphics device on AMD cards";
 
 /// `LARP_PICTURE_FLOOR=key=value,key=value`: the least the title's own value of an option may be.
 /// The title gives a Series S its lowest shadows and reflections (a sun map of 1536 texels, lamps'

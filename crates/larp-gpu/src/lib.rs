@@ -238,6 +238,8 @@ pub use watch::{
 
 pub mod hud_layout;
 
+mod driverthreads;
+pub use driverthreads::set_driver_thread_cpus;
 pub mod xeunlock;
 
 /// The tests' program asks for the D3D12 in `D3D12` folder beside it, as `larp.exe` does (`agility.rs`): Windows 10's

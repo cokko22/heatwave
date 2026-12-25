@@ -3222,11 +3222,13 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let is_amd = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x1002);
+        let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let is_amd = desc.is_some_and(|d| d.VendorId == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        larp_shader::emit::set_host_rdna2(is_amd && desc.is_some_and(|d| is_rx_6000(d.DeviceId)));
+        if let Some(programs) = larp_shader::emit::heap_nonuniform_key() {
+            tracing::info!(programs, "host device: an RX 6000: programs whose heap indices are marked per lane (LARP_HEAP_NONUNIFORM)");
+        }
         crate::barriers::host_is_amd(is_amd);
         let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_7 };
         // SAFETY: a plain query into a structure of ours. (A runtime that knows no 6.7 refuses it.)
@@ -22767,5 +22769,22 @@ mod plane_tests {
                 println!("{way}: {planes:.4} ms, the {CLASSES} draws behind it {draws:.4}");
             }
         }
+    }
+}
+
+/// Whether the PCI device id of an AMD card is one of the discrete RX 6000 cards' (RDNA 2):
+/// Navi 21, 22 and 23, and Navi 24.
+fn is_rx_6000(device_id: u32) -> bool {
+    matches!(device_id, 0x73a0..=0x73ff | 0x7420..=0x743f)
+}
+
+#[cfg(test)]
+mod rx_6000_tests {
+    #[test]
+    fn rx_6000_cards_are_told_by_their_device_id() {
+        // RX 6800/6900 XT, 6700 XT, 6600 XT, 6500 XT.
+        assert!([0x73bf, 0x73df, 0x73ff, 0x743f].into_iter().all(super::is_rx_6000));
+        // RX 5700 XT, 7900 XTX, 7600, 9070 XT, 9060 XT, Radeon 780M.
+        assert!(![0x731f, 0x744c, 0x7480, 0x7550, 0x7590, 0x15bf].into_iter().any(super::is_rx_6000));
     }
 }

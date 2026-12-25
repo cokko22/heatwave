@@ -281,6 +281,7 @@ fn mode() -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
+    quiet_driver();
     if mode() == Mode::Pairs && halves().is_some() {
         larp_gpu::on_title_frame_thread(|| bind_half(|h| h.0, Side::Title));
         larp_gpu::on_list_thread(|| bind_half(|h| h.1, Side::Layer));
@@ -385,6 +386,84 @@ fn bind_half(half: fn((usize, usize)) -> usize, side: Side) {
             "thread placement: threads with a half of the cores so far"
         );
     }
+}
+
+/// `LARP_BACKGROUND_QUIET=1`: the runtime's background compiles on two processors (`larp_gpu::driverthreads`).
+fn quiet_driver() {
+    if std::env::var("LARP_BACKGROUND_QUIET").as_deref().map(str::trim) != Ok("1") {
+        return;
+    }
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    if get(process, &mut allowed, &mut system) == 0 {
+        return;
+    }
+    let cpus = classed_cores().ok().and_then(|cores| background_cpus(&cores, system as u64, allowed as u64, bound_to().unwrap_or(0) as u64));
+    match cpus {
+        Some(cpus) => larp_gpu::set_driver_thread_cpus(system, cpus as usize),
+        None => tracing::info!("driver threads: LARP_BACKGROUND_QUIET needs {QUIET_PROCESSORS} processors in one group, all open to this process"),
+    }
+}
+
+/// With fewer processors, two of them are too large a share to give away.
+const QUIET_PROCESSORS: u32 = 8;
+
+/// The two processors for work that is no part of a frame, or none where
+/// that is not safe to choose: the last two outside those the title is
+/// `bound` to, which are cores of the slower kind or under the other cache;
+/// with the title unbound, the last two of all, one core's hardware threads
+/// where a core has two.
+fn background_cpus(cores: &[(u8, u64)], system: u64, allowed: u64, bound: u64) -> Option<u64> {
+    // (Every processor must be one of a core told here.)
+    if cores.iter().fold(0, |all, core| all | core.1) & system != system {
+        return None;
+    }
+    if allowed != system || system.count_ones() < QUIET_PROCESSORS {
+        return None;
+    }
+    let outside = system & !bound;
+    let from = if outside.count_ones() >= 2 { outside } else { system };
+    // A core's hardware threads need not have numbers next to each other.
+    let mut masks: Vec<u64> = cores.iter().map(|core| core.1 & from).filter(|&mask| mask != 0).collect();
+    masks.sort_unstable_by_key(|mask| mask.leading_zeros());
+    let mut chosen = 0u64;
+    for mut core in masks {
+        while core != 0 && chosen.count_ones() < 2 {
+            let cpu = 1 << (63 - core.leading_zeros());
+            chosen |= cpu;
+            core ^= cpu;
+        }
+    }
+    Some(chosen)
+}
+
+#[cfg(test)]
+#[test]
+fn background_work_gets_two_processors_the_title_needs_least() {
+    let pairs = |n: u32| (0..n).map(|i| (0, 0b11u64 << (2 * i))).collect::<Vec<_>>();
+    // Eight cores with two hardware threads each, nothing bound.
+    assert_eq!(background_cpus(&pairs(8), 0xffff, 0xffff, 0), Some(0xc000));
+    // The two hardware threads of a core numbered eight apart.
+    let apart: Vec<_> = (0..8).map(|i| (0, 0x101u64 << i)).collect();
+    assert_eq!(background_cpus(&apart, 0xffff, 0xffff, 0), Some(0x8080));
+    // Eight cores with one each.
+    let single: Vec<_> = (0..8).map(|i| (0, 1u64 << i)).collect();
+    assert_eq!(background_cpus(&single, 0xff, 0xff, 0), Some(0xc0));
+    // Two CCDs: the title on the first, or on the second.
+    assert_eq!(background_cpus(&pairs(16), 0xffff_ffff, 0xffff_ffff, 0xffff), Some(0xc000_0000));
+    assert_eq!(background_cpus(&pairs(16), 0xffff_ffff, 0xffff_ffff, 0xffff_0000), Some(0xc000));
+    // Performance cores in front, four slower ones behind.
+    let hybrid = [(1, 0b11), (1, 0b1100), (0, 1 << 4), (0, 1 << 5), (0, 1 << 6), (0, 1 << 7)];
+    assert_eq!(background_cpus(&hybrid, 0xff, 0xff, 0x0f), Some(0xc0));
+    // One processor outside is too few: the last two of all.
+    assert_eq!(background_cpus(&single, 0xff, 0xff, 0x7f), Some(0xc0));
+    // 64 processors, the most one group holds.
+    assert_eq!(background_cpus(&pairs(32), u64::MAX, u64::MAX, 0), Some(0b11 << 62));
+    // Too few processors, a process held to some of them, cores not all told.
+    assert_eq!(background_cpus(&pairs(3), 0x3f, 0x3f, 0), None);
+    assert_eq!(background_cpus(&pairs(8), 0xffff, 0x0fff, 0), None);
+    assert_eq!(background_cpus(&pairs(7), 0xffff, 0xffff, 0), None);
 }
 
 /// Whose a bound thread is.

@@ -171,6 +171,7 @@ fn localize_start_reason(why: &str) -> &str {
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         "host GPU upload buffers are chosen once at device startup" => "setting.start_reason.upload_buffers",
         "the experimental HUD frame reset is unavailable" => "setting.start_reason.hud_reset",
+        super::LOSES_THE_DEVICE => "setting.start_reason.loses_device",
         _ => return why,
     };
     larp_core::i18n::text(key)

@@ -748,6 +748,7 @@ impl Shader {
         props: (u32, u32),
         first_lane: bool,
     ) -> V {
+        let nonuniform = super::lower::heap_index_differs(index, nonuniform);
         // On Windows AMD (`amdxc64.dll`, RDNA 2/3/4 — #151, #636): table-backed
         // descriptor indices come from `rawBufferLoad` (VGPR). Scalarizing a
         // non-constant, uniform pixel-shader index ahead of the clamp keeps the
@@ -1390,6 +1391,27 @@ mod tests {
                 "is_amd={is_amd} on_wine={on_wine} override={override_val:?}"
             );
         }
+    }
+
+    /// A program of `LARP_HEAP_NONUNIFORM`: every index that is no constant is marked, and
+    /// none is read as one lane's.
+    #[test]
+    fn heap_indices_of_a_program_that_needs_it_are_marked() {
+        let marks = |on| {
+            crate::emit::lower::with_heap_index_per_lane(on, || {
+                HEAP_HANDLES.take();
+                let mut s = Shader::new(true);
+                let entry = s.entry;
+                let zero = s.m.i32(0);
+                let index = s.op(entry, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+                let fixed = s.m.i32(42);
+                s.heap_handle_with_first_lane(entry, index, false, false, (11, 0), true);
+                s.heap_handle_with_first_lane(entry, fixed, false, false, (11, 0), true);
+                (HEAP_HANDLES.take(), s.flags & flags::WAVE_OPS != 0)
+            })
+        };
+        assert_eq!(marks(false), (vec![(false, false), (false, false)], true));
+        assert_eq!(marks(true), (vec![(false, true), (false, false)], false));
     }
 
     /// `heap_handle_with_first_lane` scalarizes non-constant, uniform

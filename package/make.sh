@@ -15,7 +15,7 @@ cp launcher/Heatwave.exe "$H/"
 cp target/x86_64-pc-windows-msvc/play/larp.exe "$H/bin/"
 cut -c67- package/third-party.sha256 | while read -r f; do mkdir -p "$(dirname "$H/$f")"; cp "$others/$f" "$H/$f"; done
 cp -r target/shader-replace "$H/bin/shader-replace"
-# (Not used: three with which reflections flickered, and three of vodka-rdna's not yet seen in the game.)
+# (Not used: three with which reflections flickered, and one of vodka-rdna's not yet seen in the game.)
 while read -r h; do rm "$H/bin/shader-replace/$h".*; done < package/left-out.txt
 cp package/bin/OptiScaler.ini package/bin/fakenvapi.ini "$H/bin/optiscaler/"
 printf 'NVIDIA'"'"'s nvngx_dlss.dll and nvngx_dlssg.dll go here, if you have them. See README.txt.\r\n' > "$H/bin/dlss/put-dlss-here.txt"
