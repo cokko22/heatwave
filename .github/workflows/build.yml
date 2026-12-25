@@ -5,7 +5,7 @@
 # The files are stamped with where they come from. To check a download:
 #   gh attestation verify HeatwaveSetup.exe --repo cokko22/heatwave
 name: Build
-run-name: "Built by GitHub from the public source, for the doubters (${{ github.ref_name }})"
+run-name: "Heatwave ${{ github.ref_name }}, built by GitHub from the public source"
 
 on:
   push:
@@ -102,7 +102,7 @@ jobs:
           title=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message | head -1)
           { cat package/whats-new.md; echo; } > notes.md
           cat >> notes.md <<END
-          **For the doubters: this one was built by GitHub, not on my PC.**
+          **Built by GitHub from the public source, not on my PC.**
 
           - The [full build log]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) is public
           - It was made from [exactly this source]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$TAG)
