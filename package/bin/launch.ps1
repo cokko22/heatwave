@@ -165,10 +165,11 @@ foreach ($pair in ($Set -split ';' | Where-Object { $_.Trim() })) {
 }
 
 # The launcher's picks (heatwave.ini) go before the .cmd's own -Set switches.
-$generator = ''; $rate = '2x'
+$generator = ''; $rate = '2x'; $menu = $false
 if (Test-Path -LiteralPath $own) {
     $picks = @{ upscaler = 'LARP_UPSCALER'; upscaler_quality = 'LARP_UPSCALER_SCALE'; sharpening = 'LARP_SHARPENING'; world_fps = 'LARP_WORLD_FPS'; fsr_version = 'LARP_FSR_VERSION'; frame_generation = ''; frame_generation_rate = '' }
     foreach ($line in Get-Content -LiteralPath $own -Encoding UTF8) {
+        if ($line -match '^\s*optiscaler\s*=\s*on\s*$') { $menu = $true; continue }
         if ($line -match '^\s*(upscaler|upscaler_quality|sharpening|world_fps|fsr_version|frame_generation|frame_generation_rate)\s*=\s*(.+?)\s*$') {
             if ($Matches[1] -eq 'frame_generation') { $generator = $Matches[2].ToLowerInvariant(); continue }
             if ($Matches[1] -eq 'frame_generation_rate') { $rate = $Matches[2]; continue }
@@ -208,15 +209,24 @@ if ($generator -in 'fsr', 'dlss', 'mvfg') {
 elseif ($generator) { $env:LARP_FRAME_GENERATION = 'off' }
 
 # OptiScaler takes FSR over as soon as Windows finds it beside the program, so it lies in bin\optiscaler and is put
-# there (as dxgi.dll) only for a run with XeSS frame generation. A dxgi.dll that is not ours is left alone.
+# there (as dxgi.dll) only for a run with XeSS frame generation, or with OptiScaler switched on in the launcher (its
+# menu, on Insert). dxgi.heatwave says that this script put it there: any other dxgi.dll is the user's, and stays.
 $opti = Join-Path $bin 'optiscaler'
 $beside = Join-Path $bin 'dxgi.dll'
-# (By its bytes: an OptiScaler the user put there is theirs, and stays.)
 $mine = Join-Path $opti 'OptiScaler.dll'
-$ours = (Test-Path -LiteralPath $beside) -and (Test-Path -LiteralPath $mine) -and (Get-FileHash -LiteralPath $beside).Hash -eq (Get-FileHash -LiteralPath $mine).Hash
-if ($xess -and -not (Test-Path -LiteralPath (Join-Path $opti 'OptiScaler.dll'))) { throw "XeSS frame generation is picked, but $opti is not complete" }
-if ($xess) {
-    if ((Test-Path -LiteralPath $beside) -and -not $ours) { throw "${beside} is another program's: XeSS frame generation cannot start beside it" }
+$note = Join-Path $bin 'dxgi.heatwave'
+$menu = $menu -and -not $Warm
+$same = (Test-Path -LiteralPath $beside) -and (Test-Path -LiteralPath $mine) -and (Get-FileHash -LiteralPath $beside).Hash -eq (Get-FileHash -LiteralPath $mine).Hash
+$ours = $same -and (Test-Path -LiteralPath $note)
+# (The first release kept no such note; its OptiScaler.ini tells.)
+if ($same -and -not $ours) {
+    $was = Join-Path $bin 'OptiScaler.ini'
+    $ours = (Test-Path -LiteralPath $was) -and (Select-String -LiteralPath $was -Pattern '^FGOutput *= *xefg' -Quiet) -and -not (Select-String -LiteralPath $was -SimpleMatch '; Heatwave settings 2' -Quiet)
+}
+$last = if (Test-Path -LiteralPath $note) { [IO.File]::ReadAllText($note).Trim() } else { '' }
+if (($xess -or $menu) -and -not (Test-Path -LiteralPath $mine)) { throw "OptiScaler is picked, but $opti is not complete" }
+if ($xess -or $menu) {
+    if ((Test-Path -LiteralPath $beside) -and -not $same) { throw "${beside} is another program's: OptiScaler cannot start beside it" }
     # The first release's file held the test PC's own tuning (a sharpening pass, the RX 6000's FSR 4 model): it is
     # replaced once, and kept as OptiScaler.old.ini. After that the file holds the user's choices.
     $before = Join-Path $bin 'OptiScaler.ini'
@@ -229,27 +239,36 @@ if ($xess) {
         $new = -not (Test-Path -LiteralPath $to) -or ($f -like '*.dll' -and (Get-Item -LiteralPath $to).Length -ne (Get-Item -LiteralPath (Join-Path $opti $f)).Length)
         if ($new) { Copy-Item -LiteralPath (Join-Path $opti $f) $to -Force }
     }
-    Copy-Item -LiteralPath (Join-Path $opti 'OptiScaler.dll') $beside -Force
+    if (-not $same) { Copy-Item -LiteralPath $mine $beside -Force; $ours = $true }
+    if ($ours) { [IO.File]::WriteAllText($note, $(if ($xess) { 'xess' } else { 'menu' })) }
     # Its own menu's other choices stay; these are the ones the launcher decides.
     $latin = [Text.Encoding]::GetEncoding(28591)
     $optiIni = Join-Path $bin 'OptiScaler.ini'
     $text = [IO.File]::ReadAllText($optiIni, $latin)
     $four = if ($env:LARP_FSR_VERSION -and $env:LARP_FSR_VERSION -notlike '4*') { 'false' } else { 'auto' }
+    $write = @(@('Inputs', 'EnableFfxInputs', 'true'), @('Inputs', 'UseFfxInputs', 'true'), @('FSR', 'Fsr4Update', $four))
     # Frames made between two of the game's; the program lifts Intel's limit of one on other makers' cards.
-    $between = @{ '3x' = '2'; '4x' = '3' }[$rate]
-    if ($between) { $env:LARP_XESS_FG_FRAMES = $between } else { $between = '1' }
+    if ($xess) {
+        $between = @{ '3x' = '2'; '4x' = '3' }[$rate]
+        if ($between) { $env:LARP_XESS_FG_FRAMES = $between } else { $between = '1' }
+        $write += @('XeFG', 'InterpolationCount', $between), @('FrameGen', 'Enabled', 'true'), @('FrameGen', 'FGInput', 'upscaler'), @('FrameGen', 'FGOutput', 'xefg')
+    }
+    # (Frame generation that this script switched on goes off again; what the user picks in OptiScaler's menu stays.)
+    elseif ($last -ne 'menu') { $write += @('FrameGen', 'Enabled', 'false'), @('FrameGen', 'FGInput', 'nofg'), @('FrameGen', 'FGOutput', 'nofg') }
     # An RX 9000 runs FSR 4 in full precision (FP8); the packed-integer model picked in this file is the RX 6000's.
     $card = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue).Name -join ';'
     if ($card -match 'RX 90\d\d') { $text = [regex]::Replace($text, '(?m)^(Fsr4ForceEnableInt8 *= *)2\b', '${1}auto') }
-    foreach ($s in @('XeFG', 'InterpolationCount', $between), @('FrameGen', 'Enabled', 'true'), @('FrameGen', 'FGInput', 'upscaler'), @('FrameGen', 'FGOutput', 'xefg'),
-        @('Inputs', 'EnableFfxInputs', 'true'), @('Inputs', 'UseFfxInputs', 'true'), @('FSR', 'Fsr4Update', $four)) {
+    foreach ($s in $write) {
         $text = [regex]::Replace($text, "(?ms)(^\[$($s[0])\](?:(?!^\[).)*?^$($s[1]) *= *)[^\r\n]*", ('${1}' + $s[2]))
     }
     [IO.File]::WriteAllText($optiIni, $text, $latin)
-    $env:LARP_FRAME_GENERATION = 'off'
-    Write-Host "frame generation: XeSS (OptiScaler), $([int]$between + 1)x"
+    Write-Host 'OptiScaler: loaded, its menu opens with the Insert key in the game'
+    if ($xess) {
+        $env:LARP_FRAME_GENERATION = 'off'
+        Write-Host "frame generation: XeSS (OptiScaler), $([int]$between + 1)x"
+    }
 }
-elseif ($ours) { Remove-Item -LiteralPath $beside }
+elseif ($ours) { Remove-Item -LiteralPath $beside, $note -ErrorAction SilentlyContinue }
 
 # -Quick (the launcher's, while not every shader was made yet): the game waits only for the shaders that play has
 # really used so far, by the lists in bin\used (hashes only); the rest are made beside it.

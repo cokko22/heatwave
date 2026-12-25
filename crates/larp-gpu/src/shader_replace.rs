@@ -214,7 +214,19 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
     )
 }
 
+/// Pixel replacements that pick textures without a first-lane read, which AMD's driver on Windows
+/// needs (`LARP_HEAP_FIRST_LANE`): with it on, their translations are used, which have the read.
+/// (larpcity/larp #1060. Without this an RX 6650 XT was lost in the world's first frame, 2026-12-25.)
+const HEAP_FIRST_LANE_FALLBACK_PIXEL: &[&str] = &["19acd330dacc8f32", "6539386abadf88c7"];
+
+fn heap_first_lane_allowed(hash: &str, stage: &str, heap_first_lane: bool) -> bool {
+    !heap_first_lane || stage != "pixel" || !HEAP_FIRST_LANE_FALLBACK_PIXEL.contains(&hash)
+}
+
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
+    if !heap_first_lane_allowed(hash, stage, larp_shader::emit::heap_first_lane_enabled()) {
+        return None;
+    }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
     files().get(&(hash, stage))
@@ -1204,6 +1216,16 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+
+    #[test]
+    fn pixel_replacements_fall_back_under_heap_first_lane() {
+        for hash in ["6539386abadf88c7", "19acd330dacc8f32"] {
+            assert!(super::heap_first_lane_allowed(hash, "pixel", false));
+            assert!(!super::heap_first_lane_allowed(hash, "pixel", true));
+            assert!(super::heap_first_lane_allowed(hash, "compute", true));
+        }
+        assert!(super::heap_first_lane_allowed("4f4ec7b16673362f", "pixel", true));
+    }
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {

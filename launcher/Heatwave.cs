@@ -400,6 +400,13 @@ sealed class Launcher
         var rate = Choices("Frames shown", "For each frame of the game. FSR shows 2", many ? own.Get("frame_generation_rate") ?? "2x" : "2x",
             v => own.Set("frame_generation_rate", v), "2x|2x", "3x|3x", "4x|4x");
         rate.IsEnabled = many;
+        if (intel)
+        {
+            // (XeSS runs in it, so with XeSS it is on.)
+            var opti = Choices("OptiScaler", "Its own menu opens with Insert in the game. XeSS frame generation switches it on by itself",
+                Generation == "xess" ? "on" : own.Get("optiscaler") ?? "off", v => own.Set("optiscaler", v), "off|Off", "on|On");
+            opti.IsEnabled = Generation != "xess";
+        }
     }
 
     /// What generates frames: the launcher's own pick, else what the game's settings file holds.

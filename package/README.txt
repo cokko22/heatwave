@@ -25,7 +25,8 @@ F9  performance panel        F10  settings menu        F7  first person
 FRAME GENERATION (Graphics page)
 - XeSS  Intel's, through OptiScaler. 2x to 4x. Needs the FSR upscaler. Runs on any
         recent card and takes about 300 MB more of the card's memory.
-        OptiScaler is loaded only while this is picked.
+        OptiScaler is loaded while this is picked, or when it is switched on by itself
+        in the launcher. Its menu opens with the Insert key.
 - FSR   AMD's. 2x.
 - MVFG  Heatwave's own, for any card. 2x to 4x.
 - DLSS  NVIDIA's own files are not in this package. If you have them, put
