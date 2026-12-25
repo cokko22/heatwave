@@ -10527,10 +10527,10 @@ impl Host {
         // the queue is held, which the line's lock must not be taken under.
         let air = self
             .flights(crate::queues::COMPUTE, 0, |flights, waited| {
-                let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
-                let latest = live.last()?.0;
+                let mut latest = None;
                 let mut named: Option<FastSet<usize>> = Some(FastSet::default());
-                for (_, t) in &live {
+                for (value, t) in flights.iter().filter(|f| f.0 > waited) {
+                    latest = Some(*value);
                     match (t, named.as_mut()) {
                         (Some(t), Some(n)) => n.extend(
                             t.holds().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
@@ -10538,7 +10538,7 @@ impl Host {
                         _ => named = None,
                     }
                 }
-                Some((latest, named))
+                Some((latest?, named))
             })
             .flatten();
         // With the relay: the order of the queue is held from here until
@@ -11835,18 +11835,11 @@ impl Host {
             return None;
         }
         let line = line();
-        let flights: Vec<(u64, Option<&Touch>)> = line
-            .line
-            .iter()
-            .filter_map(|item| match item {
-                Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch_ref())),
-                _ => None,
-            })
-            .collect();
-        if flights.is_empty() {
-            return None;
-        }
-        Some(f(&flights, waited))
+        let flights = line.line.iter().filter_map(|item| match item {
+            Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch_ref())),
+            _ => None,
+        });
+        with_flight_slice(flights, |slice| f(slice, waited))
     }
 
     /// Before a send of the layer's to the graphics queue (title bytes,
@@ -13486,6 +13479,28 @@ impl Host {
             handle
         }
     }
+}
+
+/// Materialize each matching flight once in line order under the line lock.
+/// Short queues need only 128 bytes of stack. Spill on the ninth match,
+/// without reserving space for unrelated items on the line.
+fn with_flight_slice<'a, R>(
+    mut flights: impl Iterator<Item = (u64, Option<&'a Touch>)>,
+    f: impl FnOnce(&[(u64, Option<&'a Touch>)]) -> R,
+) -> Option<R> {
+    let mut inline = [flights.next()?; 8];
+    for i in 1..inline.len() {
+        let Some(flight) = flights.next() else {
+            return Some(f(&inline[..i]));
+        };
+        inline[i] = flight;
+    }
+    let Some(next) = flights.next() else { return Some(f(&inline)) };
+    let mut all = Vec::with_capacity(2 * inline.len());
+    all.extend_from_slice(&inline);
+    all.push(next);
+    all.extend(flights);
+    Some(f(&all))
 }
 
 impl HostList {
@@ -21907,6 +21922,23 @@ mod mips_send_wave_tests {
         assert_eq!(waves[0], (vec![], vec![0]));
         assert_eq!(waves[1], (vec![(1, dst, src), (0, srv, dst)], vec![2]));
         assert_eq!(final_states, vec![dst, src]);
+    }
+
+    #[test]
+    fn flight_slice_holds_each_flight_once_and_in_order_past_its_eight() {
+        let idle = Touch::default();
+        for n in [0u64, 1, 7, 8, 9, 16, 17, 127] {
+            let mut visits = 0;
+            let flights = (1..=n).map(|value| {
+                visits += 1;
+                (value, (value != 8).then_some(&idle))
+            });
+            let seen = with_flight_slice(flights, |slice| {
+                slice.iter().map(|&(value, touch)| (value, touch.is_some())).collect::<Vec<_>>()
+            });
+            assert_eq!(visits, n);
+            assert_eq!(seen, (n != 0).then(|| (1..=n).map(|v| (v, v != 8)).collect()));
+        }
     }
 
     #[test]

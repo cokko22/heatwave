@@ -424,13 +424,12 @@ impl Order {
     /// live list's serial (no list that could have found it is live).
     fn ready(&mut self) -> Vec<Ended> {
         let oldest = self.live.first().copied().unwrap_or(u64::MAX);
-        let mut ready = Vec::new();
-        while self.ended.front().is_some_and(|(stamp, _)| *stamp < oldest) {
-            if let Some((_, ended)) = self.ended.pop_front() {
-                ready.push(ended);
-            }
+        if self.ended.front().is_none_or(|(stamp, _)| *stamp >= oldest) {
+            return Vec::new();
         }
-        ready
+        // (The stamps are in order: what is ready is a front of known length, taken at once.)
+        let n = self.ended.partition_point(|(stamp, _)| *stamp < oldest);
+        self.ended.drain(..n).map(|(_, ended)| ended).collect()
     }
 }
 
@@ -2558,4 +2557,26 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::*;
+
+    #[test]
+    fn what_ended_before_every_live_list_comes_back_in_order_and_the_rest_waits() {
+        let mut order = Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() };
+        assert!(order.ready().is_empty());
+        for stamp in [1u64, 1, 2, 3] {
+            order.ended.push_back((stamp, Ended::Set(SetInner::default())));
+        }
+        order.live.insert(1);
+        assert!(order.ready().is_empty(), "a list of the same serial may still use it");
+        order.live = BTreeSet::from([3]);
+        assert_eq!(order.ready().len(), 3);
+        assert_eq!(order.ended.front().map(|e| e.0), Some(3));
+        order.live.clear();
+        assert_eq!(order.ready().len(), 1);
+        assert!(order.ended.is_empty());
+    }
 }
