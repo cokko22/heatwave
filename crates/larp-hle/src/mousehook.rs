@@ -104,11 +104,19 @@ fn parse_direct_camera(value: Option<&str>) -> bool {
     }
 }
 
-/// Direct 1:1 mouse camera is on by default when mouse and keyboard are active,
-/// unless opted out via `LARP_MOUSE_CAMERA=stick|0|off|false|emulated`.
+/// Direct 1:1 mouse camera is on by default unless mouse and keyboard are shut out for the run
+/// (`LARP_CONTROLS=pad`). Not asked here whether they are switched on: the F10 menu switches them
+/// while the game runs, and the hook can only be placed before it. (It was asked: who switched
+/// them on in the menu had the emulated stick, slow and with a dead zone, until the next start.)
+/// Opted out via `LARP_MOUSE_CAMERA=stick|0|off|false|emulated`.
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
-    mouse::mnk_enabled() && parse_direct_camera(std::env::var("LARP_MOUSE_CAMERA").ok().as_deref())
+    wanted(mouse::controls_mode(), std::env::var("LARP_MOUSE_CAMERA").ok().as_deref())
 });
+
+fn wanted(mode: mouse::ControlsMode, camera: Option<&str>) -> bool {
+    mode != mouse::ControlsMode::Pad && parse_direct_camera(camera)
+}
+
 /// Radians per count at `sensitivity = 1.0` (`LARP_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
     std::env::var("LARP_MOUSE_CAMERA_SENS")
@@ -149,7 +157,8 @@ fn bytes(base: usize, rva: usize, n: usize) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) }.to_vec()
 }
 
-/// Whether the direct 1:1 mouse camera hook is installed (`LARP_MOUSE_CAMERA=direct`).
+/// Whether the direct 1:1 mouse camera hook is installed (`LARP_MOUSE_CAMERA=direct`). With mouse
+/// and keyboard switched off it does nothing: the mouse is not captured then.
 pub fn active() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
@@ -496,7 +505,17 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{parse_direct_camera, wanted};
+    use crate::modules::gameinput::mouse::ControlsMode;
+
+    #[test]
+    fn the_camera_is_ready_for_a_mouse_switched_on_later() {
+        // (Nothing here asks whether mouse and keyboard are on at the start.)
+        assert!(wanted(ControlsMode::Auto, None));
+        assert!(wanted(ControlsMode::Mnk, Some("direct")));
+        assert!(!wanted(ControlsMode::Auto, Some("stick")));
+        assert!(!wanted(ControlsMode::Pad, None), "shut out for the whole run");
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {

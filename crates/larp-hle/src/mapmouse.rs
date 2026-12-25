@@ -127,8 +127,12 @@ fn map_mouse(value: Option<&str>) -> MapMouse {
 
 static MODE: LazyLock<MapMouse> =
     LazyLock::new(|| map_mouse(std::env::var("LARP_MAP_MOUSE").ok().as_deref()));
-static ON: LazyLock<bool> =
-    LazyLock::new(|| crate::modules::gameinput::mouse::mnk_enabled() && *MODE != MapMouse::Off);
+/// Whether the map's hooks are placed. Mouse and keyboard may be switched on in the F10 menu
+/// later, and the hooks only go in before the title runs; [`is_map_active`] asks whether they are on.
+static ON: LazyLock<bool> = LazyLock::new(|| {
+    use crate::modules::gameinput::mouse::{ControlsMode, controls_mode};
+    controls_mode() != ControlsMode::Pad && *MODE != MapMouse::Off
+});
 
 /// Whether the map takes only the wheel (`LARP_MAP_MOUSE=wheel`): the mouse
 /// is not let go when the map opens.
@@ -317,7 +321,7 @@ unsafe fn is_map_active_at(base: usize, handler: u64, map_cam_override: u64, rec
 /// F10 menu is closed).
 pub fn is_map_active() -> bool {
     let base = BASE.load(Ordering::Acquire);
-    if base == 0 || crate::settings::is_open() {
+    if base == 0 || crate::settings::is_open() || !crate::modules::gameinput::mouse::mnk_enabled() {
         return false;
     }
     let handler = LIVE_MAP_HANDLER.load(Ordering::Acquire) as u64;
