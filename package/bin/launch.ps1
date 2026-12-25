@@ -196,7 +196,9 @@ elseif ($generator) { $env:LARP_FRAME_GENERATION = 'off' }
 # there (as dxgi.dll) only for a run with XeSS frame generation. A dxgi.dll that is not ours is left alone.
 $opti = Join-Path $bin 'optiscaler'
 $beside = Join-Path $bin 'dxgi.dll'
-$ours = (Test-Path -LiteralPath $beside) -and (Get-Item -LiteralPath $beside).VersionInfo.ProductName -eq 'OptiScaler'
+# (By its bytes: an OptiScaler the user put there is theirs, and stays.)
+$mine = Join-Path $opti 'OptiScaler.dll'
+$ours = (Test-Path -LiteralPath $beside) -and (Test-Path -LiteralPath $mine) -and (Get-FileHash -LiteralPath $beside).Hash -eq (Get-FileHash -LiteralPath $mine).Hash
 if ($xess -and -not (Test-Path -LiteralPath (Join-Path $opti 'OptiScaler.dll'))) { throw "XeSS frame generation is picked, but $opti is not complete" }
 if ($xess) {
     if ((Test-Path -LiteralPath $beside) -and -not $ours) { throw "${beside} is another program's: XeSS frame generation cannot start beside it" }
