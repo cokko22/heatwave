@@ -294,6 +294,7 @@ dependencies = [
  "larp-loader",
  "larp-pe",
  "larp-tracy",
+ "loom",
  "opus-pure",
  "tracing",
  "windows",

@@ -80,6 +80,7 @@ impl Fields {
                 self.secondary_bias,
                 crate::perf_flags::secondary_bias(),
                 extra_bias(),
+                texture_bias_offset,
             ),
             MaxAnisotropy: if aniso {
                 ratio(filter, self.anisotropy.clamp(1, 16), aniso16())
@@ -133,6 +134,7 @@ fn lod_bias(
     secondary: f32,
     use_secondary: bool,
     extra: f32,
+    eased: impl Fn(f32) -> f32,
 ) -> f32 {
     if mip == 0 || compares {
         return bias;
@@ -140,6 +142,8 @@ fn lod_bias(
     // The console's sampler adds the second to the level whatever upscales the picture (its field is
     // signed 1.4: -2 to 1.9375); the title gives one with its own upscaler too.
     let secondary = if use_secondary && secondary.is_finite() { secondary.clamp(-2.0, 1.9375) } else { 0.0 };
+    // The upscaler's, a negative one, is eased toward 0 and never past it.
+    let secondary = if secondary < 0.0 { (secondary + eased(secondary)).min(0.0) } else { secondary };
     // Only where the title itself sharpens for its upscaler: the bias moves
     // explicit levels too, and depth pyramids, roughness levels and other
     // looked-up levels are to stay the ones the shader names.
@@ -171,6 +175,48 @@ fn extra_bias() -> f32 {
     });
     *BIAS
 }
+
+/// `LARP_TEXTURE_BIAS`: how far the upscaler's negative bias is eased toward
+/// 0. Unset or `auto`: [`auto_offset`]. A number from 0 to 2: that much; `0`
+/// (or `off`) keeps the title's bias as it is. From larp-more-better v0.6.3
+/// (`texture_bias`, GPL-3.0-or-later).
+fn texture_bias_offset(second: f32) -> f32 {
+    static FIXED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    let fixed = *FIXED.get_or_init(|| {
+        let fixed = parse_texture_bias(std::env::var("LARP_TEXTURE_BIAS").ok().as_deref());
+        match fixed {
+            Some(v) => tracing::info!("samplers: the upscaler's texture bias is eased by {v} (LARP_TEXTURE_BIAS)"),
+            None => tracing::info!("samplers: the upscaler's texture bias is eased automatically (LARP_TEXTURE_BIAS=auto)"),
+        }
+        fixed
+    });
+    fixed.unwrap_or_else(|| auto_offset(second))
+}
+
+/// `LARP_TEXTURE_BIAS` as read: `None` for auto (unset, empty, `auto` or
+/// unreadable), else the offset within 0 to 2.
+fn parse_texture_bias(text: Option<&str>) -> Option<f32> {
+    let text = text?.trim();
+    if matches!(text.to_ascii_lowercase().as_str(), "off" | "false" | "no") {
+        return Some(0.0);
+    }
+    text.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 2.0))
+}
+
+/// The least the automatic easing gives: Quality's.
+const QUALITY_OFFSET: f32 = 0.58;
+
+/// The automatic easing for the title's upscaler bias `second`. The title
+/// writes `log2(scale) - 1` there, so `-(second + 1)` is how many levels the
+/// render size is under the output's: eased one for one up to one level,
+/// then gently, and never under [`QUALITY_OFFSET`], so native-resolution
+/// anti-aliasing and Ultra Quality sample no sharper than Quality does.
+fn auto_offset(second: f32) -> f32 {
+    let x = (-(second + 1.0)).max(0.0);
+    let v = if x <= 1.0 { x } else { 1.0 + (x - 1.0) * (0.25 / 0.585) };
+    ((v * 100.0).round() / 100.0).max(QUALITY_OFFSET)
+}
+
 
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
@@ -218,12 +264,12 @@ mod tests {
 
     #[test]
     fn the_secondary_bias_reaches_samplers_between_mip_levels() {
-        assert_eq!(lod_bias(2, false, 0.25, -1.5, true, 0.0), -1.25);
-        assert_eq!(lod_bias(2, false, 0.25, -1.5, false, 0.0), 0.25);
-        assert_eq!(lod_bias(2, false, 0.0, -3.0, true, 0.0), -2.0, "the field's least");
-        assert_eq!(lod_bias(2, false, 0.25, f32::NAN, true, 0.0), 0.25);
-        assert_eq!(lod_bias(0, false, 0.25, -1.5, true, -0.75), 0.25);
-        assert_eq!(lod_bias(2, true, 0.25, -1.5, true, -0.75), 0.25);
+        assert_eq!(lod_bias(2, false, 0.25, -1.5, true, 0.0, |_| 0.0), -1.25);
+        assert_eq!(lod_bias(2, false, 0.25, -1.5, false, 0.0, |_| 0.0), 0.25);
+        assert_eq!(lod_bias(2, false, 0.0, -3.0, true, 0.0, |_| 0.0), -2.0, "the field's least");
+        assert_eq!(lod_bias(2, false, 0.25, f32::NAN, true, 0.0, |_| 0.0), 0.25);
+        assert_eq!(lod_bias(0, false, 0.25, -1.5, true, -0.75, |_| 0.0), 0.25);
+        assert_eq!(lod_bias(2, true, 0.25, -1.5, true, -0.75, |_| 0.0), 0.25);
     }
 
     #[test]
@@ -239,8 +285,34 @@ mod tests {
 
     #[test]
     fn the_added_bias_only_reaches_samplers_the_title_sharpens() {
-        assert_eq!(lod_bias(2, false, 0.0, -1.5, true, 0.5), -1.0);
-        assert_eq!(lod_bias(2, false, 0.0, 0.0, true, 0.5), 0.0);
-        assert_eq!(lod_bias(2, false, 0.0, -1.5, false, 0.5), 0.0);
+        assert_eq!(lod_bias(2, false, 0.0, -1.5, true, 0.5, |_| 0.0), -1.0);
+        assert_eq!(lod_bias(2, false, 0.0, 0.0, true, 0.5, |_| 0.0), 0.0);
+        assert_eq!(lod_bias(2, false, 0.0, -1.5, false, 0.5, |_| 0.0), 0.0);
+    }
+
+    #[test]
+    fn the_upscalers_bias_is_eased_toward_zero() {
+        use super::{QUALITY_OFFSET, auto_offset};
+        assert_eq!(auto_offset(-1.585), 0.59);
+        assert_eq!(auto_offset(-1.0), QUALITY_OFFSET);
+        assert_eq!(auto_offset(-2.0), 1.0);
+        assert!((lod_bias(2, false, 0.0, -1.585, true, 0.0, auto_offset) - -0.995).abs() < 1e-5);
+        assert_eq!(lod_bias(2, false, 0.0, -2.0, true, 0.0, auto_offset), -1.0);
+        // Never past 0; a positive one, and none, are left alone.
+        assert_eq!(lod_bias(2, false, 0.0, -0.5, true, 0.0, |_| 1.25), 0.0);
+        assert_eq!(lod_bias(2, false, 0.0, 0.5, true, 0.0, |_| 1.0), 0.5);
+        assert_eq!(lod_bias(2, false, 0.25, 0.0, true, 0.0, |_| 1.0), 0.25);
+    }
+
+    #[test]
+    fn the_texture_bias_switch_reads_auto_or_an_offset() {
+        use super::parse_texture_bias as parse;
+        for auto in [None, Some(""), Some("auto"), Some("nonsense")] {
+            assert_eq!(parse(auto), None, "{auto:?}");
+        }
+        assert_eq!(parse(Some("off")), Some(0.0));
+        assert_eq!(parse(Some("0")), Some(0.0));
+        assert_eq!(parse(Some(" 0.75 ")), Some(0.75));
+        assert_eq!(parse(Some("5")), Some(2.0));
     }
 }

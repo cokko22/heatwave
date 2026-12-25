@@ -296,6 +296,9 @@ pub fn run(
     // The near-detail area's far corners in double precision (LARP_CULL_CORNERS=0 leaves them), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::cullcorners::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // The water disturbers' order against their rotation (`LARP_WATER_DISTURBER_ORDER`, build 1.0.2.1 only).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
