@@ -4,6 +4,7 @@
 # The files are stamped with where they come from. To check a download:
 #   gh attestation verify HeatwaveSetup.exe --repo cokko22/heatwave
 name: Build
+run-name: "Built by GitHub from the public source, for the doubters (${{ github.ref_name }})"
 
 on:
   push:
@@ -91,4 +92,20 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           (cd release && sha256sum -c Heatwave-windows.zip.sha256)
-          gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes --title "Heatwave $TAG"
+          cat > notes.md <<END
+          **For the doubters: this one was built by GitHub, not on my PC.**
+
+          - The [full build log]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) is public
+          - It was made from [exactly this source]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$TAG)
+          - Check your download yourself with [GitHub's command line](https://cli.github.com): \`gh attestation verify HeatwaveSetup.exe --repo $GITHUB_REPOSITORY\`
+
+          The files from AMD, Intel, Microsoft and OptiScaler are not built here. They are the same ones as before, [checked by checksum]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$TAG/package/third-party.sha256).
+
+          **Install:** run \`HeatwaveSetup.exe\` and pick your game's folder. You need your own copy of the game, nothing here holds game files.
+
+          Checksums:
+          \`\`\`
+          $(cd release && sha256sum *)
+          \`\`\`
+          END
+          gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft --notes-file notes.md --title "Heatwave $TAG (built by GitHub)"
