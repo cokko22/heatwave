@@ -19,7 +19,7 @@
 //! prologue matches that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -48,6 +48,8 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 /// The camera counts as live while the title asked for it this recently.
 const LIVE_US: u64 = 100_000;
+/// Preserve recent direct-camera motion across a brief frame hitch.
+const HITCH_US: u64 = 250_000;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
@@ -63,9 +65,28 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
-/// Mouse counts not yet given to the camera.
-static CAM_DX: AtomicI32 = AtomicI32::new(0);
-static CAM_DY: AtomicI32 = AtomicI32::new(0);
+/// Mouse counts not yet given to the camera, with when non-zero motion was
+/// last received (µs since [`START`]; 0: none since the last clear).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Motion {
+    dx: i32,
+    dy: i32,
+    last_us: u64,
+}
+
+impl Motion {
+    const NONE: Self = Self {
+        dx: 0,
+        dy: 0,
+        last_us: 0,
+    };
+}
+
+/// One lock for the counts and their stamp: a packet, a hand-out and a clear
+/// each see and leave the three together, so a hand-out is judged by the
+/// stamp of the counts it takes. Held for a few loads and stores only; the
+/// input thread is its one writer per packet.
+static MOTION: Mutex<Motion> = Mutex::new(Motion::NONE);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
@@ -152,47 +173,100 @@ fn cached_radial_wheel_active() -> bool {
 
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
-    if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+    if BASE.load(Ordering::Relaxed) != 0 && (dx != 0 || dy != 0) {
+        add_motion_at(dx, dy, now_us());
     }
 }
 
-/// Drops motion not yet given to the camera (the mouse was let go).
+/// [`add_motion`] for a packet received at `now`: its counts and its stamp
+/// go in together.
+fn add_motion_at(dx: i32, dy: i32, now: u64) {
+    let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
+    motion.dx = motion.dx.wrapping_add(dx);
+    motion.dy = motion.dy.wrapping_add(dy);
+    motion.last_us = now;
+}
+
+/// Drops motion not yet given to the camera (the mouse was let go), with its
+/// stamp.
 pub fn clear_motion() {
-    CAM_DX.store(0, Ordering::Relaxed);
-    CAM_DY.store(0, Ordering::Relaxed);
+    *MOTION.lock().unwrap_or_else(|e| e.into_inner()) = Motion::NONE;
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
-/// title asked for the camera lately, and no weapon / radio wheel is open.
-/// Otherwise the mouse goes to the right stick.
+/// title asked for the camera recently (or recent motion crossed a short frame
+/// hitch), and no weapon / radio wheel is open. Otherwise it goes to the stick.
+///
+/// The 250 ms hitch grace deliberately does not query pause/shop menu or map
+/// state on the camera hook. If one opens mid-hitch, direct motion can remain live
+/// until that grace expires; radial-wheel and right-stick suppression remain immediate.
 pub fn camera_live() -> bool {
     if BASE.load(Ordering::Relaxed) == 0 || mouse::right_stick_mouse_active() {
         return false;
     }
+    look_live_at(now_us()) && !cached_radial_wheel_active()
+}
+
+/// [`camera_live`]'s timing at `now`: the title asked for the camera within
+/// [`LIVE_US`], or within [`HITCH_US`] with mouse motion in the last
+/// [`LIVE_US`].
+fn look_live_at(now: u64) -> bool {
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+    let (gap_us, motion_age_us) = motion_timing(now, last, || {
+        MOTION.lock().unwrap_or_else(|e| e.into_inner()).last_us
+    });
+    last != 0 && motion_fresh(gap_us, motion_age_us)
+}
+
+/// A normal look interval is live; after a hitch, recent physical motion is
+/// required to keep camera control through a brief frame gap.
+fn motion_timing(now: u64, last_look: u64, last_motion: impl FnOnce() -> u64) -> (u64, u64) {
+    let gap_us = now.saturating_sub(last_look);
+    let motion_age_us = if last_look == 0 || gap_us < LIVE_US {
+        0
+    } else {
+        let last_motion = last_motion();
+        if last_motion == 0 {
+            u64::MAX
+        } else {
+            now.saturating_sub(last_motion)
+        }
+    };
+    (gap_us, motion_age_us)
+}
+
+fn motion_fresh(gap_us: u64, motion_age_us: u64) -> bool {
+    gap_us < LIVE_US || (gap_us < HITCH_US && motion_age_us < LIVE_US)
 }
 
 /// The motion since the last hand-out; repeated for the second camera that
 /// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
-/// for (menus, the map) is dropped, so the view does not jump afterwards.
+/// for is dropped unless it is fresh enough for the bounded hitch grace; stale
+/// menu/map input therefore cannot jump the view when camera control resumes.
 fn take_motion(block: usize) -> (i32, i32) {
-    let now = now_us();
+    take_motion_at(block, now_us())
+}
+
+/// [`take_motion`] for a look at `now`.
+fn take_motion_at(block: usize, now: u64) -> (i32, i32) {
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
     let (last_block, last_us, last_dx, last_dy) = *latch;
     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
         return (last_dx, last_dy);
     }
-    let dx = CAM_DX.swap(0, Ordering::AcqRel);
-    let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US {
-        (0, 0)
-    } else {
-        (dx, dy)
+    // Both counts leave with the stamp they are judged by, in one step: a
+    // packet lands wholly before this hand-out or wholly after it. The stamp
+    // stays for `camera_live`. Lock order: BLEND_LATCH, then MOTION (only
+    // here are both held).
+    let (dx, dy, last_motion) = {
+        let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = (motion.dx, motion.dy, motion.last_us);
+        (motion.dx, motion.dy) = (0, 0);
+        taken
     };
+    let (gap_us, motion_age_us) = motion_timing(now, last, || last_motion);
+    let (dx, dy) = if last != 0 && motion_fresh(gap_us, motion_age_us) { (dx, dy) } else { (0, 0) };
     *latch = (block, now, dx, dy);
     (dx, dy)
 }
