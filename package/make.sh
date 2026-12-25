@@ -16,7 +16,7 @@ cp target/x86_64-pc-windows-msvc/play/larp.exe "$H/bin/"
 cut -c67- package/third-party.sha256 | while read -r f; do mkdir -p "$(dirname "$H/$f")"; cp "$others/$f" "$H/$f"; done
 cp -r target/shader-replace "$H/bin/shader-replace"
 # (Not used: three with which reflections flickered, and one of vodka-rdna's not yet seen in the game.)
-while read -r h; do rm "$H/bin/shader-replace/$h".*; done < package/left-out.txt
+while read -r h; do rm "$H/bin/shader-replace/$h".*; rm -f "$H/bin/shader-replace/heap-2097152/$h".*; done < package/left-out.txt
 cp package/bin/OptiScaler.ini package/bin/fakenvapi.ini "$H/bin/optiscaler/"
 printf 'NVIDIA'"'"'s nvngx_dlss.dll and nvngx_dlssg.dll go here, if you have them. See README.txt.\r\n' > "$H/bin/dlss/put-dlss-here.txt"
 cp package/licenses/* "$H/licenses/"
@@ -26,7 +26,7 @@ cp crates/larp-gpu/d3d12ma/NOTICES.txt "$H/licenses/D3D12MemoryAllocator-notices
 cp crates/larp-gpu/src/nis/LICENSE.txt "$H/licenses/NVIDIA-Image-Scaling.txt"
 cp third-party/libdeflate-1.27/COPYING "$H/licenses/libdeflate.txt"
 # The source it was built from, as it is on disk (without git's history).
-{ git ls-files; git ls-files -o --exclude-standard; } | sort -u | while read -r f; do [ -f "$f" ] && echo "$f"; done > "$out/source.txt"
+{ git ls-files; git ls-files -o --exclude-standard | grep -v "^${out#./}/"; } | sort -u | while read -r f; do [ -f "$f" ] && echo "$f"; done > "$out/source.txt"
 python - "$out/source.txt" "$H/heatwave-source.zip" <<'PY'
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[2], 'w', zipfile.ZIP_DEFLATED) as z:
