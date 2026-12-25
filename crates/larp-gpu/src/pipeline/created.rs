@@ -560,6 +560,29 @@ fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u
     whole as u64
 }
 
+/// The hashes of the containers the list in `dir` names and the store beside it lacks: with a list that came with
+/// the program, all of them, until they are taken from the player's own files ([`store_containers`]).
+pub(crate) fn wanted_containers(dir: &Path) -> io::Result<HashSet<String>> {
+    let bytes = match std::fs::read(dir.join(FILE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(error) => return Err(error),
+    };
+    let mut wanted = HashSet::new();
+    visit_listed(&bytes, |record| wanted.extend(record.shaders.into_iter().map(|(_, hash)| hash)));
+    let (stored, _) = shader_index(&dir.join(SHADERS_FILE))?;
+    wanted.retain(|hash| !stored.contains(hash));
+    Ok(wanted)
+}
+
+/// Puts containers behind the store in `dir`. Only with no title running from that folder.
+/// (After `vodka-rdna`'s `store_containers`, GPL-3.0.)
+pub(crate) fn store_containers(dir: &Path, containers: &[Vec<u8>]) -> io::Result<()> {
+    let path = dir.join(SHADERS_FILE);
+    let (_, whole) = shader_index(&path)?;
+    append(&path, whole, SHADERS_TAG, containers.iter().map(Vec::as_slice)).map(|_| ())
+}
+
 pub(crate) fn container_bytes() -> Vec<u8> {
     super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
 }
@@ -1211,5 +1234,25 @@ mod tests {
         });
         println!("made {} refused {} in {:.0} s", made.load(Relaxed), refused.load(Relaxed), began.elapsed().as_secs_f64());
         assert_eq!(refused.load(Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod shipped_list_tests {
+    use super::*;
+
+    #[test]
+    fn stored_containers_are_found_again_and_no_longer_wanted() {
+        let dir = std::env::temp_dir().join(format!("larp-shipped-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(wanted_containers(&dir).unwrap().is_empty(), "no list, nothing wanted");
+        let (a, b) = (vec![1u8; 40], vec![2u8; 9]);
+        store_containers(&dir, std::slice::from_ref(&a)).unwrap();
+        store_containers(&dir, std::slice::from_ref(&b)).unwrap();
+        let (stored, _) = shader_index(&dir.join(SHADERS_FILE)).unwrap();
+        for c in [&a, &b] {
+            assert!(stored.contains(&blake3::hash(c).to_hex()[..16]));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

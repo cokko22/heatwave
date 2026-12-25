@@ -280,7 +280,7 @@ sealed class Launcher
         Find<Grid>("Home").Visibility = tab == "Home" ? Visibility.Visible : Visibility.Collapsed;
         Find<ScrollViewer>("Sheet").Visibility = tab == "Home" ? Visibility.Collapsed : Visibility.Visible;
         Find<Border>("Toast").Visibility = Visibility.Collapsed;
-        Find<Button>("Warm").IsEnabled = still && Missing() == null && Listed;
+        Find<Button>("Warm").IsEnabled = still && Missing() == null;
         boxes.IsEnabled = still || tab == "File locations" || tab == "Console";
         console = null;
         boxes.Children.Clear();
@@ -620,7 +620,7 @@ sealed class Launcher
         play.IsEnabled = missing == null;
         play.Tag = missing == null ? null : "off";
         Progress(0, missing == null ? "Green" : "Second");
-        if (first) { Say("Ready for the first start", "It compiles the most used shaders first, so it takes longer than later ones. The rest follow while you play: the first minutes can stutter."); return; }
+        if (first) { Say("Ready for the first start", "It compiles the most used shaders first, so it takes longer than later ones. The rest follow while you play: the first minutes can stutter. Compile shaders makes all of them before."); return; }
         Say(missing ?? "Ready", missing != null || Compiled() ? "" : "Some shaders are still compiled while you play. Compile shaders makes them all first.");
     }
 

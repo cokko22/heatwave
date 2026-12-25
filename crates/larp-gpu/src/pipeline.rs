@@ -1010,6 +1010,16 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
 }
 
+/// The containers the list in `dir` names and its store lacks (`created::wanted_containers`).
+pub fn listed_containers_wanted(dir: &std::path::Path) -> std::io::Result<std::collections::HashSet<String>> {
+    created::wanted_containers(dir)
+}
+
+/// Stores containers found in the player's own files (`created::store_containers`).
+pub fn store_listed_containers(dir: &std::path::Path, containers: &[Vec<u8>]) -> std::io::Result<()> {
+    created::store_containers(dir, containers)
+}
+
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
 /// while the title's threads wait for pipelines it is fed ([`make`]).
 pub fn feed_watchdog_at(at: usize) {

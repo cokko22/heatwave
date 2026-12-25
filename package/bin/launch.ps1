@@ -181,6 +181,21 @@ if (Test-Path -LiteralPath $own) {
 # -Warm (the launcher's button): only the shaders are compiled, the game closed, and the program leaves by itself.
 if ($Warm) {
     $Log = 'play-warmup.log'
+    # Before the first start: the list of what the game makes comes from the package (no shader is in it); the program
+    # takes the shaders it names from the game's own files.
+    $lists = Join-Path $dirs['cache_dir'] 'pipelines'
+    $list = Join-Path $lists 'created-pipelines.bin'
+    $packed = Join-Path $bin 'used\created-pipelines.bin.gz'
+    if (-not (Test-Path -LiteralPath $list) -and (Test-Path -LiteralPath $packed)) {
+        New-Item -ItemType Directory -Force $lists | Out-Null
+        $in = New-Object IO.Compression.GZipStream ([IO.File]::OpenRead($packed)), ([IO.Compression.CompressionMode]::Decompress)
+        $to = [IO.File]::Create("$list.new")
+        try { $in.CopyTo($to) } finally { $to.Dispose(); $in.Dispose() }
+        Move-Item -LiteralPath "$list.new" $list
+        foreach ($f in 'drawn-pipelines.txt', 'dispatched-pipelines.txt', 'quad-pipelines.txt') {
+            if (-not (Test-Path -LiteralPath (Join-Path $lists $f))) { Copy-Item -LiteralPath (Join-Path $bin "used\$f") $lists }
+        }
+    }
 }
 
 # Frame generation: off, fsr, dlss, mvfg (the program's own ones) or xess (Intel's, through OptiScaler).

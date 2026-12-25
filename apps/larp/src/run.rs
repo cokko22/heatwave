@@ -342,12 +342,58 @@ pub fn compile(exe: &Path) -> Result<()> {
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
     let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
-    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
+    let pipelines = pipelines_dir(&cfg, &settings)?;
+    take_listed_containers(title_dir, &pipelines)?;
+    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines);
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     larp_hle::modules::d3d12x::compile_listed(&|done, all| eprintln!("pipelines: {done} made, {} waiting", all - done)).map_err(anyhow::Error::msg)?;
     eprintln!("pipelines: preload done, leaving");
     // (As a preload run leaves: nothing here is worth taking apart.)
     std::process::exit(0);
+}
+
+/// Before the title ever ran, the list of its pipelines is the one that came with the program
+/// (`bin/used`), which holds hashes and drawing states only: the shaders it names are taken from the
+/// player's own files here. Nothing to do once the store beside the list has them.
+fn take_listed_containers(title_dir: &Path, pipelines: &Path) -> Result<()> {
+    /// About as much as is held before it is written.
+    const BATCH: usize = 64 << 20;
+    let mut wanted = larp_hle::listed_containers_wanted(pipelines)?;
+    let all = wanted.len();
+    if all == 0 {
+        return Ok(());
+    }
+    eprintln!("shaders: {all} are taken from the game's files");
+    let (mut found, mut bytes) = (Vec::new(), 0);
+    let mut files: Vec<_> = walkdir::WalkDir::new(title_dir)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| Some((e.metadata().ok()?.len(), e.into_path())))
+        .filter(|(len, _)| *len <= crate::shader::MAX_FILE)
+        .collect();
+    // (The executable and the shader files are small: they are read first, and the rest only while something lacks.)
+    files.sort_unstable();
+    for (_, file) in files {
+        if wanted.is_empty() {
+            break;
+        }
+        let Ok(data) = std::fs::read(&file) else { continue };
+        for source in crate::shader::sources(&data) {
+            let Some(container) = source.bytes() else { continue };
+            if wanted.remove(&blake3::hash(&container).to_hex()[..16]) {
+                bytes += container.len();
+                found.push(container.into_owned());
+            }
+        }
+        if bytes >= BATCH {
+            larp_hle::store_listed_containers(pipelines, &found)?;
+            (found, bytes) = (Vec::new(), 0);
+        }
+    }
+    larp_hle::store_listed_containers(pipelines, &found)?;
+    eprintln!("shaders: {} of {all} taken from the game's files", all - wanted.len());
+    Ok(())
 }
 
 /// The folder compiled pipelines are kept in: `LARP_PIPELINE_CACHE_DIR`,
