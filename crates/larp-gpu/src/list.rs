@@ -1101,7 +1101,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         return E_INVALIDARG;
     }
     larp_tracy::title_thread_name("title: records lists");
-    crate::host::title_frame_thread();
+    // (With the lists written down, a translator of ours is here, not the title: `thin::list_reset`.)
+    if !thin_on() {
+        crate::host::title_frame_thread();
+    }
     let _zone = larp_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).

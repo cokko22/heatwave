@@ -195,6 +195,12 @@ $ours = (Test-Path -LiteralPath $beside) -and (Get-Item -LiteralPath $beside).Ve
 if ($xess -and -not (Test-Path -LiteralPath (Join-Path $opti 'OptiScaler.dll'))) { throw "XeSS frame generation is picked, but $opti is not complete" }
 if ($xess) {
     if ((Test-Path -LiteralPath $beside) -and -not $ours) { throw "${beside} is another program's: XeSS frame generation cannot start beside it" }
+    # The first release's file held the test PC's own tuning (a sharpening pass, the RX 6000's FSR 4 model): it is
+    # replaced once, and kept as OptiScaler.old.ini. After that the file holds the user's choices.
+    $before = Join-Path $bin 'OptiScaler.ini'
+    if ((Test-Path -LiteralPath $before) -and -not (Select-String -LiteralPath $before -SimpleMatch '; Heatwave settings 2' -Quiet)) {
+        Move-Item -LiteralPath $before (Join-Path $bin 'OptiScaler.old.ini') -Force
+    }
     foreach ($f in 'libxess.dll', 'libxess_fg.dll', 'libxell.dll', 'fakenvapi.dll', 'fakenvapi.ini', 'OptiScaler.ini') {
         $to = Join-Path $bin $f
         # (After an update the libraries are new ones; an .ini holds the user's own choices.)

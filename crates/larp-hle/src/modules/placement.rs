@@ -378,6 +378,12 @@ fn halves() -> Option<(usize, usize)> {
 fn bind_half(half: fn((usize, usize)) -> usize, side: Side) {
     if let Some(halves) = halves() {
         bind_to(current_thread(), half(halves), side);
+        // (More of the title's threads than cores would wait for each other: the count is for the log.)
+        tracing::info!(
+            title = BOUND_THREADS[Side::Title as usize].load(Relaxed),
+            lists = BOUND_THREADS[Side::Layer as usize].load(Relaxed),
+            "thread placement: threads with a half of the cores so far"
+        );
     }
 }
 

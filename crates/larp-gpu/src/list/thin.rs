@@ -2274,6 +2274,7 @@ extern "system" fn list_close(this: This) -> HRESULT {
     S_OK
 }
 extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    crate::host::title_frame_thread();
     if allocator.is_null() {
         return E_INVALIDARG;
     }
@@ -2283,6 +2284,7 @@ extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HR
     S_OK
 }
 extern "system" fn list_reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
+    crate::host::title_frame_thread();
     list_reset(this, allocator, pipeline)
 }
 
