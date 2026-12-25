@@ -46,7 +46,7 @@ pub mod water_order;
 
 pub use host::HostPolicy;
 pub use larp_gpu::xeunlock::prepare as prepare_xess;
-pub use larp_gpu::pipeline::{listed_containers_wanted, store_listed_containers};
+pub use larp_gpu::pipeline::{listed_containers_wanted, merge_shipped_list, store_listed_containers};
 pub use registry::{HleExport, HleModule, registry};
 pub use larp_gpu::bvh;
 pub use larp_gpu::cardmem;

@@ -343,6 +343,13 @@ pub fn compile(exe: &Path) -> Result<()> {
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
     let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
     let pipelines = pipelines_dir(&cfg, &settings)?;
+    // (Unpacked there by launch.ps1.)
+    let shipped = pipelines.join("shipped-pipelines.bin");
+    if shipped.is_file() {
+        let added = larp_hle::merge_shipped_list(&pipelines, &shipped)?;
+        eprintln!("pipelines: {added} of the list that comes with the program were new here");
+        std::fs::remove_file(&shipped)?;
+    }
     take_listed_containers(title_dir, &pipelines)?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines);
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;

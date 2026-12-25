@@ -560,6 +560,41 @@ fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u
     whole as u64
 }
 
+/// The whole records of a list, as written, and where the next one goes.
+fn bodies(bytes: &[u8]) -> (Vec<&[u8]>, u64) {
+    let mut found = Vec::new();
+    if !bytes.starts_with(TAG) {
+        return (found, 0);
+    }
+    let mut at = Reader(&bytes[TAG.len()..]);
+    let mut whole = TAG.len();
+    while let Some(body) = at.u32().and_then(|len| at.bytes(len as usize)).filter(|body| listed(body).is_some()) {
+        whole += 4 + body.len();
+        found.push(body);
+    }
+    (found, whole as u64)
+}
+
+/// Puts the records of `shipped` (the list that comes with the program) that the player's own list in `dir` lacks
+/// behind it: who played an earlier version has a list of their own, with only what they met so far, and would meet
+/// the rest in play, a second each. Only with no title running from that folder.
+pub(crate) fn merge_list(dir: &Path, shipped: &Path) -> io::Result<usize> {
+    let path = dir.join(FILE);
+    let own = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    let new = std::fs::read(shipped)?;
+    let (mine, whole) = bodies(&own);
+    let mut known: HashSet<&[u8]> = mine.into_iter().collect();
+    let added: Vec<&[u8]> = bodies(&new).0.into_iter().filter(|body| known.insert(body)).collect();
+    if !added.is_empty() {
+        append(&path, whole, TAG, added.iter().copied())?;
+    }
+    Ok(added.len())
+}
+
 /// The hashes of the containers the list in `dir` names and the store beside it lacks: with a list that came with
 /// the program, all of them, until they are taken from the player's own files ([`store_containers`]).
 pub(crate) fn wanted_containers(dir: &Path) -> io::Result<HashSet<String>> {
@@ -1240,6 +1275,37 @@ mod tests {
 #[cfg(test)]
 mod shipped_list_tests {
     use super::*;
+
+    /// A record with one shader and no state.
+    fn record(hash: u64) -> Vec<u8> {
+        let mut body = vec![1u8, 0];
+        body.extend(hash.to_le_bytes());
+        body.push(0);
+        body
+    }
+
+    #[test]
+    fn a_shipped_list_adds_only_what_the_own_one_lacks() {
+        let dir = std::env::temp_dir().join(format!("larp-merged-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shipped = dir.join("shipped.bin");
+        let (a, b, c) = (record(1), record(2), record(3));
+        append(&shipped, 0, TAG, [&b[..], &c[..]].into_iter()).unwrap();
+        // The own list, with a torn record at its end.
+        let own = dir.join(FILE);
+        append(&own, 0, TAG, [&a[..], &b[..]].into_iter()).unwrap();
+        let mut torn = std::fs::read(&own).unwrap();
+        torn.extend([40, 0, 0, 0, 1]);
+        std::fs::write(&own, torn).unwrap();
+        assert_eq!(merge_list(&dir, &shipped).unwrap(), 1);
+        assert_eq!(merge_list(&dir, &shipped).unwrap(), 0, "a second time adds nothing");
+        let bytes = std::fs::read(&own).unwrap();
+        assert_eq!(bodies(&bytes), (vec![&a[..], &b[..], &c[..]], bytes.len() as u64));
+        // No list yet: the shipped one whole.
+        std::fs::remove_file(&own).unwrap();
+        assert_eq!(merge_list(&dir, &shipped).unwrap(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn stored_containers_are_found_again_and_no_longer_wanted() {

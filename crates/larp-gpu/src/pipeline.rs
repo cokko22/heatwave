@@ -972,6 +972,7 @@ pub(crate) fn alive_line() -> String {
 }
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
+mod grace;
 pub(crate) mod host;
 mod make;
 pub use make::compile_listed;
@@ -1013,6 +1014,11 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 /// The containers the list in `dir` names and its store lacks (`created::wanted_containers`).
 pub fn listed_containers_wanted(dir: &std::path::Path) -> std::io::Result<std::collections::HashSet<String>> {
     created::wanted_containers(dir)
+}
+
+/// Adds what the list `shipped` names to the one in `dir` (`created::merge_list`); how many were new.
+pub fn merge_shipped_list(dir: &std::path::Path, shipped: &std::path::Path) -> std::io::Result<usize> {
+    created::merge_list(dir, shipped)
 }
 
 /// Stores containers found in the player's own files (`created::store_containers`).

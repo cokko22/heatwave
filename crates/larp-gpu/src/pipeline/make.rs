@@ -40,6 +40,9 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+/// No draw was lost to the frame's wait budget yet.
+const NO_DROPPED_FRAME: u64 = u64::MAX;
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -58,11 +61,12 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
+    /// The latest frame a budgeted wait dropped a draw with this pipeline in:
+    /// it is skipped for the rest of that frame. Later frames wait in full
+    /// (#335), once its grace window is used up where there is one.
+    dropped_frame: AtomicU64,
+    /// Its grace window after a missed budget (`LARP_PIPELINE_GRACE_MS`), made at the first miss.
+    grace: OnceLock<Box<super::grace::Grace>>,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -78,6 +82,10 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 impl Pending {
+    fn grace(&self) -> &super::grace::Grace {
+        self.grace.get_or_init(|| Box::new(super::grace::Grace::new()))
+    }
+
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(
             shaders.iter().map(|s| (s.stage, s.hash.as_str())),
@@ -93,7 +101,8 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            grace: OnceLock::new(),
             base: None,
             essential: AtomicBool::new(false),
         }
@@ -113,7 +122,8 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            grace: OnceLock::new(),
             base: Some(base.clone()),
             essential: AtomicBool::new(false),
         }
@@ -661,12 +671,22 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             wait_for(p, frame);
             return p.made.get()?.as_ref();
         }
-        match budgeted_wait(
+        let grace_window = super::grace::window();
+        match run_budgeted_wait_graced(
             p.lasting(),
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
+            &p.dropped_frame,
+            frame,
             pipeline_wait_budget(),
             quad_variant_waits(),
+            || grace_window.and_then(|w| p.grace.get()?.ticket(crate::host::now_ms(), w)),
+            |budget| wait_budgeted(p, frame, budget),
+            || p.made.get().is_some(),
+            |missed, ticket| {
+                if grace_window.is_some() {
+                    p.grace().lost_for(ticket, missed, crate::host::now_ms());
+                }
+            },
         ) {
             BudgetedWait::SkipQuadVariant => {
                 // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
@@ -674,14 +694,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 // this variant in the background. Spend 0 ms of the frame's wait
                 // budget so normal pipelines keep the full budget.
             }
-            BudgetedWait::Wait(budget) => {
-                wait_budgeted(p, frame, budget);
-                if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
-                }
+            BudgetedWait::SkipInFlight => {
+                // Lost to the budget earlier in this frame: no second wait in it.
+            }
+            BudgetedWait::Wait(_) => {
+                // Waited, and a miss written down, in `run_budgeted_wait_graced`.
             }
             BudgetedWait::DefaultPath => {
                 if waits_for_all() {
@@ -704,6 +721,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BudgetedWait {
     SkipQuadVariant,
+    SkipInFlight,
     Wait(Duration),
     DefaultPath,
 }
@@ -717,7 +735,8 @@ enum BudgetedWait {
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
-    dropped_once: bool,
+    dropped_frame: u64,
+    frame: u64,
     budget: Option<Duration>,
     quad_variant_waits: bool,
 ) -> BudgetedWait {
@@ -729,9 +748,78 @@ fn budgeted_wait(
     }
     match budget {
         Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
+        Some(d) if dropped_frame == NO_DROPPED_FRAME => BudgetedWait::Wait(d),
+        Some(_) if frame <= dropped_frame => BudgetedWait::SkipInFlight,
         _ => BudgetedWait::DefaultPath,
     }
+}
+
+/// Records the latest frame in which a pipeline missed its budgeted wait.
+/// Uses a monotonic CAS (`fetch_update`) from `NO_DROPPED_FRAME` to the
+/// highest missed frame so out-of-order concurrent misses cannot regress the
+/// marker to an earlier frame and re-expose a later already-dropped frame to
+/// same-frame `DefaultPath` escalation. Without a grace window, [`budgeted_wait`]
+/// only returns `Wait` while `dropped_frame == NO_DROPPED_FRAME`, so only
+/// threads already inside a budgeted wait before the first miss publishes can
+/// call this; once those in-flight misses settle at `F_max`, every strictly
+/// later frame (`frame > F_max`) escalates to `DefaultPath` (#335). With one
+/// ([`super::grace`]), each later frame's miss is recorded here until the
+/// window is used up.
+fn record_budget_miss(dropped_frame: &AtomicU64, frame: u64) {
+    // Clamp below the sentinel so a pathological `u64::MAX` frame can never
+    // re-open `BudgetedWait::Wait`.
+    let recorded = frame.min(NO_DROPPED_FRAME - 1);
+    let _ = dropped_frame.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        if cur == NO_DROPPED_FRAME || recorded > cur {
+            Some(recorded)
+        } else {
+            None
+        }
+    });
+}
+
+/// The budgeted wait as draws take it, with the grace window (`LARP_PIPELINE_GRACE_MS`,
+/// [`super::grace`]): a non-lasting pipeline that missed the budget in an
+/// earlier frame, and would now wait in full ([`BudgetedWait::DefaultPath`]),
+/// spends only the budget again while `in_grace()` says its window is not used
+/// up. Every miss is told to `lost`, which keeps the window's frame count.
+#[allow(clippy::too_many_arguments)]
+fn run_budgeted_wait_graced(
+    lasting: bool,
+    is_quad_variant: bool,
+    dropped_frame: &AtomicU64,
+    frame: u64,
+    budget: Option<Duration>,
+    quad_variant_waits: bool,
+    in_grace: impl FnOnce() -> Option<super::grace::Ticket>,
+    wait_fn: impl FnOnce(Duration),
+    is_ready: impl FnOnce() -> bool,
+    lost: impl FnOnce(u64, super::grace::Ticket),
+) -> BudgetedWait {
+    let mut ticket = super::grace::Ticket::FIRST;
+    let dropped = dropped_frame.load(Ordering::Acquire);
+    let mut action = budgeted_wait(lasting, is_quad_variant, dropped, frame, budget, quad_variant_waits);
+    // `in_grace` runs only here, after a miss in an earlier frame; a window it
+    // finds used up starts over, so this ask waits in full ([`super::grace::Grace::ticket`]).
+    if let (BudgetedWait::DefaultPath, Some(d)) = (action, budget)
+        && !lasting
+        && !is_quad_variant
+        && dropped != NO_DROPPED_FRAME
+        && frame > dropped
+        && let Some(active) = in_grace()
+    {
+        ticket = active;
+        action = BudgetedWait::Wait(d);
+    }
+    if let BudgetedWait::Wait(d) = action {
+        wait_fn(d);
+        if !is_ready() {
+            // The window first: a later frame that sees the miss must find it open, or it waits in full.
+            lost(frame, ticket);
+            record_budget_miss(dropped_frame, frame);
+        }
+    }
+    action
 }
 
 /// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
@@ -762,7 +850,17 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
+        let raw = std::env::var("LARP_PIPELINE_WAIT_MS").ok();
+        let set = raw.as_deref().is_some_and(|v| !v.trim().is_empty());
+        let window = super::grace::window();
+        let budget = super::grace::budget(parse_wait_budget(raw.as_deref()), set, window.is_some());
+        if let (Some(w), Some(_)) = (window, budget) {
+            tracing::info!(
+                window_ms = w.as_millis() as u64,
+                "pipelines: a graphics draw whose pipeline is being made stays out of later frames too, until the \
+                 window is used up (LARP_PIPELINE_GRACE_MS)"
+            );
+        }
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
@@ -3300,14 +3398,14 @@ mod tests {
     }
 
     #[test]
-    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
+    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_the_dropped_frame() {
         let b = Some(Duration::from_millis(8));
         // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
         for lasting in [false, true] {
             for is_quad in [false, true] {
-                for dropped_once in [false, true] {
+                for dropped in [NO_DROPPED_FRAME, 9] {
                     assert_eq!(
-                        budgeted_wait(lasting, is_quad, dropped_once, None, true),
+                        budgeted_wait(lasting, is_quad, dropped, 10, None, true),
                         BudgetedWait::DefaultPath
                     );
                 }
@@ -3315,29 +3413,29 @@ mod tests {
         }
         // Lasting pipelines keep the default wait path.
         assert_eq!(
-            budgeted_wait(true, false, false, b, true),
+            budgeted_wait(true, false, NO_DROPPED_FRAME, 10, b, true),
             BudgetedWait::DefaultPath
         );
         assert_eq!(
-            budgeted_wait(true, true, false, b, true),
+            budgeted_wait(true, true, NO_DROPPED_FRAME, 10, b, true),
             BudgetedWait::DefaultPath
         );
         // Non-lasting quad_mask variants skip spending wait budget (base fallback).
         assert_eq!(
-            budgeted_wait(false, true, false, b, true),
+            budgeted_wait(false, true, NO_DROPPED_FRAME, 10, b, true),
             BudgetedWait::SkipQuadVariant
         );
         assert_eq!(
-            budgeted_wait(false, true, true, b, true),
+            budgeted_wait(false, true, 9, 10, b, true),
             BudgetedWait::SkipQuadVariant
         );
         // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
         assert_eq!(
-            budgeted_wait(false, false, false, b, true),
+            budgeted_wait(false, false, NO_DROPPED_FRAME, 10, b, true),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
         assert_eq!(
-            budgeted_wait(false, false, true, b, true),
+            budgeted_wait(false, false, 9, 10, b, true),
             BudgetedWait::DefaultPath
         );
     }
@@ -3352,32 +3450,128 @@ mod tests {
     }
 
     #[test]
+    fn the_grace_window_begins_before_a_miss_is_visible() {
+        use super::super::grace::Ticket;
+        let b = Some(Duration::from_millis(1));
+        let slow = AtomicU64::new(NO_DROPPED_FRAME);
+        let mut seen = Vec::new();
+        for frame in [10, 11] {
+            run_budgeted_wait_graced(
+                false, false, &slow, frame, b, false,
+                || Some(Ticket::FIRST), |_| {}, || false,
+                |_, _| seen.push(slow.load(Ordering::Acquire)),
+            );
+        }
+        assert_eq!(seen, [NO_DROPPED_FRAME, 10]);
+        assert_eq!(slow.load(Ordering::Acquire), 11);
+    }
+
+    #[test]
+    fn a_pipeline_in_its_grace_window_keeps_the_budget_in_later_frames() {
+        use super::super::grace::Ticket;
+        let b = Some(Duration::from_millis(1));
+        let slow = AtomicU64::new(NO_DROPPED_FRAME);
+        let (mut waits, mut lost) = (0usize, Vec::new());
+        // First miss, frame 10: a budgeted wait, recorded and told to the window.
+        assert_eq!(
+            run_budgeted_wait_graced(
+                false, false, &slow, 10, b, false,
+                || unreachable!("not asked on a first miss"),
+                |_| waits += 1, || false, |f, _| lost.push(f),
+            ),
+            BudgetedWait::Wait(Duration::from_millis(1))
+        );
+        // Same frame: skipped as before, no wait.
+        assert_eq!(
+            run_budgeted_wait_graced(false, false, &slow, 10, b, false, || Some(Ticket::FIRST), |_| waits += 1, || false, |f, _| lost.push(f)),
+            BudgetedWait::SkipInFlight
+        );
+        // A later frame within the window: the budget again, not a full wait.
+        assert_eq!(
+            run_budgeted_wait_graced(false, false, &slow, 11, b, false, || Some(Ticket::FIRST), |_| waits += 1, || false, |f, _| lost.push(f)),
+            BudgetedWait::Wait(Duration::from_millis(1))
+        );
+        assert_eq!(slow.load(Ordering::Acquire), 11);
+        assert_eq!((waits, lost.as_slice()), (2, &[10, 11][..]));
+        // The window used up: a later frame waits in full (#335).
+        assert_eq!(
+            run_budgeted_wait_graced(false, false, &slow, 12, b, false, || None, |_| waits += 1, || false, |f, _| lost.push(f)),
+            BudgetedWait::DefaultPath
+        );
+        assert_eq!(waits, 2);
+    }
+
+    #[test]
+    fn a_late_graced_wait_cannot_reopen_the_window_the_next_draw_closed() {
+        use super::super::grace::{FRAMES, Grace, Ticket};
+
+        let g = Grace::new();
+        for f in 0..u64::from(FRAMES) {
+            g.lost(f, 0);
+        }
+        let dropped = AtomicU64::new(u64::from(FRAMES) - 1);
+        let window = Duration::from_millis(3000);
+        let budget = Duration::from_millis(1);
+        // No scheduling or sleeps: completing B from inside A's wait forces the ordering.
+        let a = run_budgeted_wait_graced(false, false, &dropped, 10, Some(budget), false,
+            || g.ticket(2999, window),
+            |_| {
+                let b = run_budgeted_wait_graced(false, false, &dropped, 11, Some(budget), false,
+                    || g.ticket(3000, window), |_| panic!("B must use the full wait"),
+                    || false, |_, _| panic!("B did not take a bounded wait"));
+                assert_eq!(b, BudgetedWait::DefaultPath);
+            },
+            || false, |frame, ticket| g.lost_for(ticket, frame, 3001));
+        assert_eq!(a, BudgetedWait::Wait(budget));
+        let next = run_budgeted_wait_graced(false, false, &dropped, 12, Some(budget), false,
+            || g.ticket(3002, window), |_| panic!("A renewed the old window"),
+            || false, |_, _| panic!("the closed window cannot lose another budgeted wait"));
+        assert_eq!(next, BudgetedWait::DefaultPath);
+
+        // A genuinely new epoch still accepts its own completion and ignores
+        // a delayed first-ever miss from the old epoch in either order.
+        g.lost(20, 3100);
+        let fresh = g.ticket(3100, window).unwrap();
+        assert_ne!(fresh, Ticket::FIRST);
+        for f in 21..28 {
+            g.lost_for(Ticket::FIRST, f, 3200);
+        }
+        let active = run_budgeted_wait_graced(false, false, &dropped, 28, Some(budget), false,
+            || g.ticket(6100, window), |_| {}, || false, |f, t| {
+                assert_eq!(t, fresh);
+                g.lost_for(t, f, 6101);
+            });
+        assert_eq!(active, BudgetedWait::Wait(budget));
+        assert_eq!(g.ticket(6102, window), Some(fresh));
+    }
+
+    #[test]
     fn quad_mask_variants_are_not_waited_for_by_default() {
         let b = Some(Duration::from_millis(8));
         for budget in [None, b] {
-            for dropped_once in [false, true] {
+            for dropped in [NO_DROPPED_FRAME, 9] {
                 assert_eq!(
-                    budgeted_wait(false, true, dropped_once, budget, false),
+                    budgeted_wait(false, true, dropped, 10, budget, false),
                     BudgetedWait::SkipQuadVariant
                 );
                 // A lasting variant (a bake target) keeps the default wait.
                 assert_eq!(
-                    budgeted_wait(true, true, dropped_once, budget, false),
+                    budgeted_wait(true, true, dropped, 10, budget, false),
                     BudgetedWait::DefaultPath
                 );
             }
         }
         // Other pipelines are unchanged by it.
         assert_eq!(
-            budgeted_wait(false, false, false, None, false),
+            budgeted_wait(false, false, NO_DROPPED_FRAME, 10, None, false),
             BudgetedWait::DefaultPath
         );
         assert_eq!(
-            budgeted_wait(true, false, false, None, false),
+            budgeted_wait(true, false, NO_DROPPED_FRAME, 10, None, false),
             BudgetedWait::DefaultPath
         );
         assert_eq!(
-            budgeted_wait(false, false, false, b, false),
+            budgeted_wait(false, false, NO_DROPPED_FRAME, 10, b, false),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
     }

@@ -77,6 +77,9 @@ $env:LARP_OPT_SKIP_UNTOUCHED_LISTS = '0'
 # Each frame waits at most 8 ms for graphics pipelines still being compiled: fewer shader hitches
 # while driving (16, 32, 64 wait longer; 0 or unset is off).
 $env:LARP_PIPELINE_WAIT_MS = '8'
+# One that takes longer stays out of the picture for up to this long while it is compiled beside the game, where the
+# game stood still for it before (up to a second each in a tester's log). '0': as before.
+$env:LARP_PIPELINE_GRACE_MS = '3000'
 # Screen effects left out of the title's shaders (ported from VODKA; changing one retranslates once): on a Series S
 # only. A Series X and the PS5 Pro settings keep the game's own look.
 $effects = if ($SeriesS) { '0' } else { '1' }
@@ -182,19 +185,23 @@ if (Test-Path -LiteralPath $own) {
 # -Warm (the launcher's button): only the shaders are compiled, the game closed, and the program leaves by itself.
 if ($Warm) {
     $Log = 'play-warmup.log'
-    # Before the first start: the list of what the game makes comes from the package (no shader is in it); the program
-    # takes the shaders it names from the game's own files.
+    # The list of what the game makes comes with the package (no shader is in it); the program adds what the player's
+    # own list lacks, and takes the shaders it names from the game's own files.
     $lists = Join-Path $dirs['cache_dir'] 'pipelines'
-    $list = Join-Path $lists 'created-pipelines.bin'
     $packed = Join-Path $bin 'used\created-pipelines.bin.gz'
-    if (-not (Test-Path -LiteralPath $list) -and (Test-Path -LiteralPath $packed)) {
+    if (Test-Path -LiteralPath $packed) {
         New-Item -ItemType Directory -Force $lists | Out-Null
+        $list = Join-Path $lists 'shipped-pipelines.bin'
         $in = New-Object IO.Compression.GZipStream ([IO.File]::OpenRead($packed)), ([IO.Compression.CompressionMode]::Decompress)
         $to = [IO.File]::Create("$list.new")
         try { $in.CopyTo($to) } finally { $to.Dispose(); $in.Dispose() }
-        Move-Item -LiteralPath "$list.new" $list
+        Move-Item -LiteralPath "$list.new" $list -Force
         foreach ($f in 'drawn-pipelines.txt', 'dispatched-pipelines.txt', 'quad-pipelines.txt') {
-            if (-not (Test-Path -LiteralPath (Join-Path $lists $f))) { Copy-Item -LiteralPath (Join-Path $bin "used\$f") $lists }
+            $mine = Join-Path $lists $f
+            $have = New-Object 'Collections.Generic.HashSet[string]'
+            if (Test-Path -LiteralPath $mine) { foreach ($l in [IO.File]::ReadAllLines($mine)) { [void]$have.Add($l.Trim()) } }
+            $more = @([IO.File]::ReadAllLines((Join-Path $bin "used\$f")) | Where-Object { $_.Trim() -and $have.Add($_.Trim()) })
+            if ($more) { [IO.File]::AppendAllText($mine, "`n" + ($more -join "`n") + "`n") }
         }
     }
 }
