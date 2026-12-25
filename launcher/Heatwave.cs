@@ -24,7 +24,7 @@ using System.Windows.Threading;
 
 [assembly: AssemblyTitle("Heatwave")]
 [assembly: AssemblyProduct("Heatwave")]
-[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyVersion("1.6.0.0")]
 
 namespace Heatwave
 {
@@ -112,6 +112,8 @@ sealed class Launcher
         MouseButtonEventHandler drag = delegate(object s, MouseButtonEventArgs e) { if (e.ButtonState == MouseButtonState.Pressed) Window.DragMove(); };
         Find<Border>("Rail").MouseLeftButtonDown += drag;
         Find<Image>("Scene").MouseLeftButtonDown += drag;
+        Find<Button>("Fluxer").Click += delegate { Try(() => Process.Start("https://fluxer.gg/xhFvfB8Y")); };
+        Find<Button>("Kofi").Click += delegate { Try(() => Process.Start("https://ko-fi.com/cokko22")); };
         Find<Button>("Min").Click += delegate { Window.WindowState = WindowState.Minimized; };
         Find<Button>("Shut").Click += delegate { Window.Close(); };
         Window.Closing += delegate(object s, System.ComponentModel.CancelEventArgs e)

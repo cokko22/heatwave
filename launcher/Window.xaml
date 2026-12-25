@@ -108,6 +108,21 @@
       </ControlTemplate></Setter.Value></Setter>
     </Style>
 
+    <!-- A page on the web, at the foot of the side bar: Tag holds the drawing before its name. -->
+    <Style x:Key="Out" TargetType="Button">
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Foreground" Value="#9A9A9A"/>
+      <Setter Property="FontFamily" Value="Bahnschrift, Segoe UI"/><Setter Property="FontSize" Value="14"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border Height="38" Background="Transparent" Padding="24,0,0,0">
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <Path Data="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" Stroke="{TemplateBinding Foreground}" StrokeThickness="1.5" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Width="18" Height="18" VerticalAlignment="Center" Margin="0,0,11,0"/>
+            <ContentPresenter VerticalAlignment="Center"/>
+          </StackPanel>
+        </Border>
+        <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="#FFFFFF"/></Trigger></ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+
     <Style x:Key="Link" TargetType="Button">
       <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Foreground" Value="{StaticResource Soft}"/>
       <Setter Property="HorizontalAlignment" Value="Left"/><Setter Property="Margin" Value="0,12,0,0"/>
@@ -163,19 +178,23 @@
   <Grid>
     <DockPanel>
       <Border x:Name="Rail" DockPanel.Dock="Left" Width="205" Background="{StaticResource Bg}" BorderBrush="#2E2E2E" BorderThickness="0,0,1,0">
-        <StackPanel>
-          <StackPanel Orientation="Horizontal" Margin="22,36,0,26">
+        <DockPanel LastChildFill="False">
+          <StackPanel DockPanel.Dock="Bottom" Margin="0,0,0,22">
+            <Button x:Name="Fluxer" Style="{StaticResource Out}" Content="Fluxer server" ToolTip="Opens fluxer.gg in your browser" Tag="M2,3 L16,3 L16,13 L8,13 L4.5,16.5 L4.5,13 L2,13 Z M6,8 L6.01,8 M9,8 L9.01,8 M12,8 L12.01,8"/>
+            <Button x:Name="Kofi" Style="{StaticResource Out}" Content="Support on Ko-fi" ToolTip="Opens ko-fi.com in your browser" Tag="M2,6 L13,6 L13,12 A3,3 0 0 1 10,15 L5,15 A3,3 0 0 1 2,12 Z M13,7.5 L14,7.5 A2.3,2.3 0 0 1 14,12 L13,12 M5.5,1.5 L5.5,3.5 M9.5,1.5 L9.5,3.5"/>
+          </StackPanel>
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="22,36,0,26">
             <Image x:Name="Logo" Width="36" Height="36" VerticalAlignment="Center" Margin="0,0,12,0" RenderOptions.BitmapScalingMode="HighQuality"/>
             <TextBlock x:Name="Brand" Text="HEATWAVE" FontFamily="Bahnschrift, Segoe UI" FontWeight="Bold" FontSize="21" VerticalAlignment="Center"/>
           </StackPanel>
-          <StackPanel x:Name="Nav">
+          <StackPanel x:Name="Nav" DockPanel.Dock="Top">
             <RadioButton Style="{StaticResource Nav}" Content="Home" IsChecked="True"/>
             <RadioButton Style="{StaticResource Nav}" Content="Graphics"/>
             <RadioButton Style="{StaticResource Nav}" Content="Game settings"/>
             <RadioButton Style="{StaticResource Nav}" Content="File locations"/>
             <RadioButton Style="{StaticResource Nav}" Content="Console"/>
           </StackPanel>
-        </StackPanel>
+        </DockPanel>
       </Border>
 
       <Grid>
