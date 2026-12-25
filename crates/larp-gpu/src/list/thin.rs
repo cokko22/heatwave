@@ -1397,6 +1397,7 @@ fn start() {
             TRANSLATOR.set(true);
             let slot = i.min(MOST_THREADS - 1);
             SHARD.set(slot);
+            crate::host::list_thread();
             if fast_cores {
                 crate::host::frame_thread();
             }

@@ -13,15 +13,17 @@ WHAT YOU NEED
 FIRST START
 1. Extract the zip anywhere but inside the game's folder.
 2. Start Heatwave.exe. Under File locations, pick the game's folder.
-3. Under Graphics, pick Series S (8 GB or less) or Series X (more).
-4. Press Play. The first start compiles the game's shaders with a counter at the
-   top of the window. It takes about 15 minutes: let it finish. Later starts are quick.
+3. Under Graphics, pick Series S (8 GB or less), Series X (more), or PS5 Pro (12 GB
+   or more).
+4. Press Play. The first start compiles the most used shaders, with a counter at the
+   top of the window. The rest follow while you play, so the first minutes can stutter.
+   Compile shaders, in Heatwave, makes them all before (about 15 minutes).
 
 IN THE GAME
 F9  performance panel        F10  settings menu        F7  first person
 
 FRAME GENERATION (Graphics page)
-- XeSS  Intel's, through OptiScaler. 2x. Needs the FSR upscaler. Runs on any
+- XeSS  Intel's, through OptiScaler. 2x to 4x. Needs the FSR upscaler. Runs on any
         recent card and takes about 300 MB more of the card's memory.
         OptiScaler is loaded only while this is picked.
 - FSR   AMD's. 2x.

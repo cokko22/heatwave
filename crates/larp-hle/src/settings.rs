@@ -921,6 +921,22 @@ fn floors_are_read_and_name_options_and_values_there_are() {
     }
 }
 
+/// The PS5 Pro list of `package/bin/launch.ps1` names options there are, with values they have.
+#[cfg(test)]
+#[test]
+fn the_pro_profile_names_options_and_values_there_are() {
+    let script = include_str!("../../../package/bin/launch.ps1");
+    let from = script.find("if ($Pro) {").expect("the profile");
+    let list = &script[from..from + script[from..].find("\n}").expect("its end")];
+    let text: String = list.lines().filter_map(|l| l.split('\'').nth(1)).collect();
+    let floors = parse_floors(&text);
+    assert_eq!(floors.len(), 45);
+    for (key, value) in floors {
+        let def = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("no option {key}"));
+        assert!(def.choices.iter().any(|c| c.text == value), "{key} {value}");
+    }
+}
+
 /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
 /// values into `block`, which the title is about to make current; the
 /// title's own values read from it first where ours are not in it.

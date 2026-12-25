@@ -8,13 +8,14 @@ out=$1; others=$2
 (cd "$others" && sha256sum --quiet -c "$OLDPWD/package/third-party.sha256")
 [ -n "$out" ] && [ ! -e "$out" ] || { echo "the folder to make must not be there yet: $out"; exit 1; }
 H="$out/Heatwave"; mkdir -p "$H/bin"/{D3D12,fsr,dlss,optiscaler} "$H/licenses" "$H/mods"
-cp package/{README.txt,options.ini,controls.example.ini,configure.cmd,series-s.cmd,series-x.cmd} "$H/"
+cp package/{README.txt,options.ini,controls.example.ini,configure.cmd,series-s.cmd,series-x.cmd,series-x-pro.cmd} "$H/"
 cp package/bin/{launch,configure}.ps1 "$H/bin/"
+cp -r package/bin/used "$H/bin/used"
 cp launcher/Heatwave.exe "$H/"
 cp target/x86_64-pc-windows-msvc/play/larp.exe "$H/bin/"
 cut -c67- package/third-party.sha256 | while read -r f; do mkdir -p "$(dirname "$H/$f")"; cp "$others/$f" "$H/$f"; done
 cp -r target/shader-replace "$H/bin/shader-replace"
-# (Three replacements that are in the source are not used: reflections flickered with them.)
+# (Not used: three with which reflections flickered, and three of vodka-rdna's not yet seen in the game.)
 while read -r h; do rm "$H/bin/shader-replace/$h".*; done < package/left-out.txt
 cp package/bin/OptiScaler.ini package/bin/fakenvapi.ini "$H/bin/optiscaler/"
 printf 'NVIDIA'"'"'s nvngx_dlss.dll and nvngx_dlssg.dll go here, if you have them. See README.txt.\r\n' > "$H/bin/dlss/put-dlss-here.txt"

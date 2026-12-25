@@ -8,7 +8,7 @@
 # each launch).
 # The other launchers (quality, timing, diag) start this same file with -Set 'NAME=value;NAME=value',
 # switches on top of the ones below, and -Log, their log's name: no launcher keeps settings of its own.
-param([switch]$Intro, [switch]$SeriesS, [string]$Set = '', [string]$Log = 'play.log', [switch]$Warm)
+param([switch]$Intro, [switch]$SeriesS, [switch]$Pro, [string]$Set = '', [string]$Log = 'play.log', [switch]$Warm, [switch]$Quick)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -77,12 +77,14 @@ $env:LARP_OPT_SKIP_UNTOUCHED_LISTS = '0'
 # Each frame waits at most 8 ms for graphics pipelines still being compiled: fewer shader hitches
 # while driving (16, 32, 64 wait longer; 0 or unset is off).
 $env:LARP_PIPELINE_WAIT_MS = '8'
-# Screen effects left out of the title's shaders (ported from VODKA; changing one retranslates once).
-$env:LARP_DEPTH_OF_FIELD = '0'
-$env:LARP_VIGNETTE = '0'
-$env:LARP_HEAT_HAZE = '0'
+# Screen effects left out of the title's shaders (ported from VODKA; changing one retranslates once): on a Series S
+# only. A Series X and the PS5 Pro settings keep the game's own look.
+$effects = if ($SeriesS) { '0' } else { '1' }
+$env:LARP_DEPTH_OF_FIELD = $effects
+$env:LARP_VIGNETTE = $effects
+$env:LARP_HEAT_HAZE = $effects
 # The dark top/bottom screen gradient (dark screen edges).
-$env:LARP_DARK_EDGES = '0'
+$env:LARP_DARK_EDGES = $effects
 # Film grain and lens flares, left out where the game builds its post-processing (no shader change):
 # $env:LARP_FILM_GRAIN = '0'
 # $env:LARP_LENS_FLARES = '0'
@@ -90,15 +92,37 @@ $env:LARP_DARK_EDGES = '0'
 if (Test-Path -LiteralPath (Join-Path $here 'mods\VarIableWeather.dll')) { $env:LARP_WEATHER_FIX = '0' }  # (that mod drives the weather itself)
 # Variable rate shading: the title's per-draw rates go to the card (needs vrs_enabled = on in settings.ini).
 $env:LARP_VRS = '0'
+# Textures under the upscaler: the game sharpens them by a whole level more than the picture can show, which shimmers;
+# auto eases that, '0' leaves it as on the console.
+$env:LARP_TEXTURE_BIAS = 'auto'
 # Discarded pixels of leaves, fences, hair and glass go on with their neighbours, as on the console: texture detail
 # at their edges is right. '0': the simpler form (one long shader rebuild at the next start; no breakable-glass pass).
 $env:LARP_KILLS_GO_ON = '1'
 # Each shadow map has its own readable copy again: sharing one mixed up the shadows of several lights.
 $env:LARP_SHARED_TWINS = '0'
 # The game's own brightness shift and dark vignette while driving fast or aiming ('1' or a # in front: as the game has it).
-$env:LARP_AIM_VIGNETTE = '0'
+$env:LARP_AIM_VIGNETTE = $effects
 # Graphics quality: the game's own settings, nothing raised. A list here raises settings above them.
 $env:LARP_PICTURE_FLOOR = ''
+# PS5 Pro (series-x-pro.cmd): a Series X with these raised at least this far, for cards of 12 GB and more. An option
+# set in the F10 menu goes before its value here. (The set is vodka-rdna's, from recompdev/tequila and LMB.)
+if ($Pro) {
+    $env:LARP_PICTURE_FLOOR = (
+        'bvh_quality=ultra,rt_directional_shadows=low,rt_lod_light_shadows=on,rt_dynamic_shadows=on,' +
+        'global_illumination_quality=high,reflection_quality=high,mirror_quality=high,' +
+        'directional_shadow_quality=high,local_shadow_quality=high,shadow_soft_shadows=high,' +
+        'directional_screen_space_shadow_quality=2,lighting_quality=high,particle_quality=high,' +
+        'subsurface_scatter_quality=high,tessellation=high,texture_quality=high,volumetrics_quality=medium,' +
+        'water_quality=high,async_compute_enabled=on,damage_models_enabled=on,decal_quality=high,' +
+        'decoration_resolution_shift=0,deepsurface_quality=high,fur_display_quality=high,' +
+        'hair_gpu_memory_budget=high,hair_simulation_quality=high,texture_streaming_quality=medium,' +
+        'ped_max_texture_quality=high,ped_prop_max_texture_quality=high,pom_quality=high,' +
+        'shadow_alpha_shadow_quality=high,shadow_alpha_tinted_shadows=on,shadow_grass_shadows=high,' +
+        'shadow_long_shadows=on,shadow_particle_shadows=on,vehicle_max_texture_quality=ultra,vehicle_hd_count=2,' +
+        'volumetrics_lighting_quality=medium,volumetrics_raymarch_resolution_unclamped=on,' +
+        'water_lighting_quality=high,water_simulation_quality=high,water_surface_wave_sim_quality=high,' +
+        'weapon_max_texture_quality=medium,map_msaa=on,timecycle_quality=medium')
+}
 if ($opt['fsr_fg_version'] -ne 'default') { $env:LARP_FSR_FG_VERSION = $opt['fsr_fg_version'] }
 # Crowd / traffic density, 0 to 1.5 (1 = the game's own; lower = fewer peds and cars, less CPU).
 $env:LARP_CROWD_DENSITY = $opt['crowd_density']
@@ -183,15 +207,35 @@ if ($xess) {
     $optiIni = Join-Path $bin 'OptiScaler.ini'
     $text = [IO.File]::ReadAllText($optiIni, $latin)
     $four = if ($env:LARP_FSR_VERSION -and $env:LARP_FSR_VERSION -notlike '4*') { 'false' } else { 'auto' }
-    foreach ($s in @('FrameGen', 'Enabled', 'true'), @('FrameGen', 'FGInput', 'upscaler'), @('FrameGen', 'FGOutput', 'xefg'),
+    # Frames made between two of the game's; the program lifts Intel's limit of one on other makers' cards.
+    $between = @{ '3x' = '2'; '4x' = '3' }[$rate]
+    if ($between) { $env:LARP_XESS_FG_FRAMES = $between } else { $between = '1' }
+    # An RX 9000 runs FSR 4 in full precision (FP8); the packed-integer model picked in this file is the RX 6000's.
+    $card = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue).Name -join ';'
+    if ($card -match 'RX 90\d\d') { $text = [regex]::Replace($text, '(?m)^(Fsr4ForceEnableInt8 *= *)2\b', '${1}auto') }
+    foreach ($s in @('XeFG', 'InterpolationCount', $between), @('FrameGen', 'Enabled', 'true'), @('FrameGen', 'FGInput', 'upscaler'), @('FrameGen', 'FGOutput', 'xefg'),
         @('Inputs', 'EnableFfxInputs', 'true'), @('Inputs', 'UseFfxInputs', 'true'), @('FSR', 'Fsr4Update', $four)) {
         $text = [regex]::Replace($text, "(?ms)(^\[$($s[0])\](?:(?!^\[).)*?^$($s[1]) *= *)[^\r\n]*", ('${1}' + $s[2]))
     }
     [IO.File]::WriteAllText($optiIni, $text, $latin)
     $env:LARP_FRAME_GENERATION = 'off'
-    Write-Host 'frame generation: XeSS (OptiScaler)'
+    Write-Host "frame generation: XeSS (OptiScaler), $([int]$between + 1)x"
 }
 elseif ($ours) { Remove-Item -LiteralPath $beside }
+
+# -Quick (the launcher's, while not every shader was made yet): the game waits only for the shaders that play has
+# really used so far, by the lists in bin\used (hashes only); the rest are made beside it.
+$known = Join-Path $dirs['cache_dir'] 'pipelines'
+if ($Quick -and -not $Warm) {
+    if (-not (Test-Path -LiteralPath (Join-Path $known 'drawn-pipelines.txt'))) {
+        New-Item -ItemType Directory -Force $known | Out-Null
+        foreach ($f in 'drawn-pipelines.txt', 'dispatched-pipelines.txt', 'quad-pipelines.txt') {
+            $from = Join-Path (Join-Path $bin 'used') $f
+            if ((Test-Path -LiteralPath $from) -and -not (Test-Path -LiteralPath (Join-Path $known $f))) { Copy-Item -LiteralPath $from $known }
+        }
+    }
+    $env:LARP_HOLD_SHORT = '1'
+}
 
 $logs = $dirs['log_dir']
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
@@ -206,7 +250,7 @@ if ($SeriesS) { $args_ += @('--console', 'series-s') }
 if ($opt['stream_budget'] -ne 'default') { $args_ += @('--stream-budget', $opt['stream_budget']) }
 $args_ += '--'
 if (-not $Intro) { $args_ += '-skipToIIS' }
-Write-Host "game: $title, as an Xbox Series $(if ($SeriesS) { 'S' } else { 'X' })"
+Write-Host "game: $title, as an Xbox Series $(if ($SeriesS) { 'S' } else { 'X' })$(if ($Pro) { ', PS5 Pro settings' })"
 Write-Host "options.ini: $($opt['frame_rate']) frames a second, stream budget $($opt['stream_budget']), FSR frame generation version $($opt['fsr_fg_version'])"
 Write-Host "log:  $log"
 # LARP_EXE (from -Set): another build of the program, a path under bin.

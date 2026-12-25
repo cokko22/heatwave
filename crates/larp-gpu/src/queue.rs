@@ -856,6 +856,7 @@ fn execute_part(this: This, count: u32, lists: *const This) {
             lists
         };
         larp_tracy::title_thread_name("title: submits");
+        crate::host::title_frame_thread();
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
         crate::passes::submitted(
@@ -1189,6 +1190,7 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: presents");
+    crate::host::title_frame_thread();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     crate::hitch::presenting();

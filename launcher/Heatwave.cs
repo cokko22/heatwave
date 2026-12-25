@@ -68,9 +68,10 @@ sealed class Launcher
         // file, name, what it is on its card, log
         new[] { "series-s.cmd", "Series S", "For low-end PCs (8 GB VRAM or less)", "play-new.log" },
         new[] { "series-x.cmd", "Series X", "For PCs with more than 8 GB VRAM", "play.log" },
+        new[] { "series-x-pro.cmd", "PS5 Pro", "Best picture, for 12 GB VRAM or more", "play.log" },
     };
     /// What picking a profile sets: resolution, frame rate limit (upscaler FSR, quality, both).
-    static readonly string[][] Profiles = { new[] { "1920x1080", "60" }, new[] { "3840x2160", "30" } };
+    static readonly string[][] Profiles = { new[] { "1920x1080", "60" }, new[] { "3840x2160", "30" }, new[] { "3840x2160", "30" } };
 
     public readonly Window Window;
     readonly string home;
@@ -208,7 +209,7 @@ sealed class Launcher
             new[] { "RESOLUTION", size == null || size == "default" ? "Default" : size.Substring(size.IndexOf('x') + 1) + "p" },
             new[] { "LIMIT", (options.Get("frame_rate") ?? "60") + " fps" },
             new[] { "UPSCALER", scaler == "fsr" ? "FSR " + (own.Get("fsr_version") ?? FromCmd("LARP_FSR_VERSION") ?? "4.1") : scaler.ToUpperInvariant() },
-            Generation == "off" ? null : new[] { "FRAME GEN", Generation == "xess" ? "XeSS" : Generation.ToUpperInvariant() },
+            Generation == "off" ? null : new[] { "FRAME GEN", (Generation == "xess" ? "XeSS" : Generation.ToUpperInvariant()) + (Generation == "fsr" ? "" : " " + (own.Get("frame_generation_rate") ?? "2x")) },
         }.Where(f => f != null))
         {
             var two = new StackPanel { Margin = new Thickness(18, 0, 0, 0) };
@@ -369,7 +370,7 @@ sealed class Launcher
         Choices("Frame rate limit", "The most the game aims for", options.Get("frame_rate") ?? "60", v => { options.Set("frame_rate", v); own.Set("world_fps", v); }, "30|30 fps", "60|60 fps", "120|120 fps", "240|240 fps");
         Setting("menu_style.ini", false, "display_mode", "Display mode", null, "borderless", "windowed|Window", "borderless|Borderless");
         ComboBox quality = null, version = null;
-        bool many = Generation == "dlss" || Generation == "mvfg";
+        bool many = Generation == "dlss" || Generation == "mvfg" || Generation == "xess";
         var scalers = new List<string> { "off|Off", "fsr|FSR" };
         if (File.Exists(At(@"bin\dlss\nvngx_dlss.dll"))) scalers.Add("dlss|DLSS");
         Choices("Upscaler", scalers.Count > 2 ? "DLSS works on NVIDIA cards only" : "Draws the game smaller and enlarges it", Effective("upscaler", "LARP_UPSCALER", "upscaler"),
@@ -396,7 +397,7 @@ sealed class Launcher
         makers.Add("mvfg|MVFG");
         Choices("Frame generation", "Adds generated frames between the real ones: smoother, with a little more delay. XeSS needs the FSR upscaler" + (nvidia ? "; DLSS on NVIDIA cards" : ""), Generation,
             v => { own.Set("frame_generation", v); if (v == "xess") own.Set("upscaler", "fsr"); Again(); }, makers.ToArray());
-        var rate = Choices("Frames shown", "For each frame of the game. XeSS and FSR show 2", many ? own.Get("frame_generation_rate") ?? "2x" : "2x",
+        var rate = Choices("Frames shown", "For each frame of the game. FSR shows 2", many ? own.Get("frame_generation_rate") ?? "2x" : "2x",
             v => own.Set("frame_generation_rate", v), "2x|2x", "3x|3x", "4x|4x");
         rate.IsEnabled = many;
     }
@@ -615,15 +616,12 @@ sealed class Launcher
     {
         var missing = Missing();
         bool first = missing == null && !Listed;
-        bool compiled = missing == null && (first || Compiled());
         play.Content = "Play";
-        play.IsEnabled = compiled;
-        play.Tag = compiled ? null : "off";
-        // (Compiling is the step to take until it is done: it gets the green button.)
-        Find<Button>("Warm").Style = Style(missing == null && !compiled ? "Play" : "Second");
-        Progress(0, compiled ? "Green" : "Second");
-        if (first) { Say("Ready for the first start", "It compiles the shaders first, which takes about 15 minutes. Leave the game open until its counter is done."); return; }
-        Say(missing ?? (compiled ? "Ready" : Version[1] + " shaders are not compiled yet"), missing != null || compiled ? "" : "Press Compile shaders and leave its window open until it closes by itself.");
+        play.IsEnabled = missing == null;
+        play.Tag = missing == null ? null : "off";
+        Progress(0, missing == null ? "Green" : "Second");
+        if (first) { Say("Ready for the first start", "It compiles the most used shaders first, so it takes longer than later ones. The rest follow while you play: the first minutes can stutter."); return; }
+        Say(missing ?? "Ready", missing != null || Compiled() ? "" : "Some shaders are still compiled while you play. Compile shaders makes them all first.");
     }
 
     /// warm: only compile the shaders, and leave.
@@ -633,13 +631,12 @@ sealed class Launcher
         if (running) return;
         var missing = Missing();
         if (missing != null) { Say(missing, ""); return; }
-        if (!warm && Listed && !Compiled()) { Idle(); return; }
         var file = Version[0];
         Try(() =>
         {
             if (warm) own.Set("compiling", file);
             // The .cmd ends with a pause: with nothing to read it goes on by itself.
-            started = Process.Start(new ProcessStartInfo("cmd.exe", "/d /c \"\"" + At(file) + "\"" + (warm ? " -Warm" : "") + "\"")
+            started = Process.Start(new ProcessStartInfo("cmd.exe", "/d /c \"\"" + At(file) + "\"" + (warm ? " -Warm" : Compiled() ? "" : " -Quick") + "\"")
             {
                 WorkingDirectory = home, UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
                 RedirectStandardOutput = true, RedirectStandardError = true,
@@ -750,17 +747,23 @@ sealed class Launcher
         catch (IOException) { return null; }
     }
 
+    /// Whether a run's log says that every listed shader was made: after the game got its input, none is waited for.
+    static bool AllMade(IEnumerable<string> log)
+    {
+        return log.SkipWhile(l => !l.Contains("the title gets its input")).Any(l => l.Contains("without a host pipeline (0 being made)"));
+    }
+
     /// Whether the shaders of the profile picked were compiled to the end for the program it runs now.
     bool Compiled()
     {
         var stamp = Stamp();
         if (stamp == null) return false;
         if (own.Get("compiled_" + Version[0]) == stamp) return true;
-        // (A start of the game that got its input had every shader made: that is kept too.)
+        // (A run of the game in which the last one was made counts too.)
         var ran = new FileInfo(Path.Combine(Logs, Version[3]));
         try
         {
-            if (ran.Exists && ran.LastWriteTimeUtc.Ticks > long.Parse(stamp, CultureInfo.InvariantCulture) && Lines(ran.FullName).Any(l => l.Contains("the title gets its input")))
+            if (ran.Exists && ran.LastWriteTimeUtc.Ticks > long.Parse(stamp, CultureInfo.InvariantCulture) && AllMade(Lines(ran.FullName)))
             {
                 own.Set("compiled_" + Version[0], stamp);
                 return true;

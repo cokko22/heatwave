@@ -2832,6 +2832,43 @@ pub fn on_frame_thread(start: fn()) {
     let _ = ON_FRAME_THREAD.set(start);
 }
 
+/// What a thread of the title's that a frame waits for (it records, sends or presents) calls the
+/// first time it does (`larp-hle`'s placement).
+static ON_TITLE_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what each of the title's frame threads calls once.
+pub fn on_title_frame_thread(start: fn()) {
+    let _ = ON_TITLE_FRAME_THREAD.set(start);
+}
+
+/// Called wherever the title records, sends or presents; does its work once a thread.
+#[inline]
+pub(crate) fn title_frame_thread() {
+    thread_local! {
+        static SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if SEEN.with(|seen| seen.replace(true)) {
+        return;
+    }
+    if let Some(start) = ON_TITLE_FRAME_THREAD.get() {
+        start();
+    }
+}
+
+/// What each of the threads that translate the title's lists calls first (`larp-hle`'s placement).
+static ON_LIST_THREAD: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what each of the list translators calls first.
+pub fn on_list_thread(start: fn()) {
+    let _ = ON_LIST_THREAD.set(start);
+}
+
+pub(crate) fn list_thread() {
+    if let Some(start) = ON_LIST_THREAD.get() {
+        start();
+    }
+}
+
 /// Opts the current thread out of Windows 11 EcoQoS execution-speed
 /// throttling (nothing on Windows 10).
 pub(crate) fn disable_thread_power_throttling() {
@@ -14558,24 +14595,15 @@ impl HostList {
         }
         let at = *used;
         *used += room;
-        // Read as a constant buffer (a root view) and through a raw view (a
-        // table's constants): every read state a shader's buffer takes.
-        let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        let constants = if self.compute { constants } else { constants | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
         crate::cardzones::waited(self, || "LAYER card_constants".to_owned());
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
-            if *readable {
-                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            }
-            // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
+            // Enhanced barriers, not a legacy UAV barrier: the copy must see what this list's compute shaders
+            // wrote to the shadow (the weather particles' counters: the falling rain).
+            crate::barriers::card_copy_before(self, Some(&shadow.buffer), buffer, *readable);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            crate::barriers::card_copy_after(self, Some(&shadow.buffer), buffer);
             *readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,

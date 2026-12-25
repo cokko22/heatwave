@@ -166,7 +166,7 @@ mod work_queue;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
+pub use host::{alt_enter, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_list_thread, on_report, on_title_frame_thread, set_borderless};
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
@@ -237,3 +237,24 @@ pub use watch::{
 };
 
 pub mod hud_layout;
+
+pub mod xeunlock;
+
+/// The tests' program asks for the D3D12 in `D3D12` folder beside it, as `larp.exe` does (`agility.rs`): Windows 10's
+/// own is too old for the tests that need a device. Without that folder they get Windows' own.
+#[cfg(test)]
+mod agility_for_tests {
+    #[repr(transparent)]
+    pub struct Path(*const u8);
+    // SAFETY: it points to a constant.
+    unsafe impl Sync for Path {}
+    #[unsafe(no_mangle)]
+    #[used]
+    pub static D3D12SDKVersion: u32 = 620;
+    #[unsafe(no_mangle)]
+    #[used]
+    pub static D3D12SDKPath: Path = Path(c".\\D3D12\\".as_ptr().cast());
+    #[unsafe(link_section = ".drectve")]
+    #[used]
+    static EXPORTS: [u8; 57] = *b" /EXPORT:D3D12SDKVersion,DATA /EXPORT:D3D12SDKPath,DATA  ";
+}

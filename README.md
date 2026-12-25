@@ -19,10 +19,10 @@ Heatwave started from larp v1.2.3-amd (gamingwithhomie) in December 2026. Some 3
 **New in Heatwave**
 
 - **A launcher and a setup program.** No .cmd files or .ini files to edit: profile, resolution, upscaler, frame generation and folders are picked in a window, and shaders can be compiled with the game closed.
-- **XeSS frame generation** through OptiScaler, as a choice in the launcher. OptiScaler is loaded only while it is picked, so FSR 4 runs untouched otherwise.
+- **XeSS frame generation**, 2x to 4x, through OptiScaler, as a choice in the launcher. OptiScaler is loaded only while it is picked, so FSR 4 runs untouched otherwise.
 - **Resizable BAR on Windows 10** for AMD cards. Direct3D offers it to programs only from Windows 11 24H2 on; Heatwave uses the AMD driver's own per-game way. On the test PC the card read upload memory at 75 to 100 GB/s in place of 14.
 - **Shorter shaders on AMD cards.** The translator writes less code for the same result: the console's own instructions where the card has them, wave sizes as on the console, no needless loops. The changes were held against 270 of the game's real programs.
-- **Shader compiling that takes about 15 minutes** on the test PC, and starts after it that skip what was already checked.
+- **A short first start.** The game waits for the 8,000 or so shaders that play really uses, not for all 100,000; the rest are compiled beside it, or all at once from the launcher (about 15 minutes on the test PC).
 - **Steadier frames.** The game's threads run in the console's order, waits end on time, the card's clock is kept from sinking between frames, and logs and saves are written beside the game's threads.
 - **Ray tracing that does less.** A structure asked for again with the same geometry is not built again, and builds share their barriers.
 - **Card memory that fits 8 GB.** Shadow maps share memory, heaps are smaller and are emptied when the card fills up, and texture detail follows the room that is left.
@@ -49,8 +49,8 @@ It is made and tested on one card, a Radeon RX 6650 XT; others may have problems
 
 1. Run `HeatwaveSetup.exe`. (Windows may warn about it, since it is not signed: More info, Run anyway. Or take
    `Heatwave-windows.zip` from the [release](https://github.com/cokko22/heatwave/releases/latest) and extract it yourself.)
-2. In Heatwave, under Graphics, pick Series S (8 GB or less) or Series X.
-3. Press Play. The first start compiles the shaders, about 15 minutes, with a counter at the top of the window.
+2. In Heatwave, under Graphics, pick Series S (8 GB or less), Series X, or PS5 Pro (12 GB or more).
+3. Press Play. The first start compiles the most used shaders before the game goes on; the rest follow while you play, so the first minutes can stutter. Compile shaders in the launcher makes them all first.
 
 More: [controls](docs/controls-and-input.md), [every switch](docs/environment-variables.md),
 [questions](docs/faq.md), [troubleshooting](docs/troubleshooting-and-crashes.md). (The last two come from
@@ -94,6 +94,7 @@ Huge thanks to everyone whose PRs, debugging, DRED/RGD captures, and hardware te
 - **Linux / SteamOS / Proton:** `@cadae`, `@r32601366`.
 - **Controls, Input, Ultrawide, UI & Localisation:** `@greedtv92`, `@IndianStalker`, `@Kassadd`, `@860776819`, `@Logard0`, `@Lynat1k`, `@Wraithstalker90`, `@H-Bole`, `@Magn-coder`, `@SheppardX`, `@Omnicrash`, `@compl3xity1337`.
 - **VODKA** and **LarpCeption** (`GPL-3.0-or-later`), from which many of the speed-ups were taken over.
+- **[vodka-rdna](https://git.gtahub.st/VGLALALA/vodka-rdna)** by VGLALALA and contributors (`GPL-3.0`) and **larp-more-better**: the PS5 Pro settings, the fixes for shadow rings at headlights, blurry streamed textures, flickering water, missing rain and texture shimmer, the ray query crash on RX 9000 cards (found by LiquidChrist and Vados2343), and XeSS 3x and 4x.
 - **[OptiScaler](https://github.com/optiscaler/OptiScaler)** (`GPL-3.0`), which brings Intel's XeSS frame generation.
 
 Licensed under **GPL-3.0-or-later**: see [LICENSE](LICENSE). Other parts: `package/licenses/THIRD-PARTY.txt`.

@@ -196,6 +196,8 @@ pub fn run(
         }
     }
     let _pad_release = PadReleaseGuard;
+    // XeSS frame generation at 3x and 4x through OptiScaler, before it makes its context.
+    larp_hle::prepare_xess();
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.

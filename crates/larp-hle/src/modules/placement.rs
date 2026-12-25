@@ -55,6 +55,12 @@
 //!   recording thread's core busy for 76 to 84% of its running time, kernel
 //!   traces.) A host that cannot give each console processor
 //!   a core of its own gets no placement.
+//! - `pairs`: for a CPU whose cores are all alike with two processors each (8 cores and 16
+//!   processors, say): the title's threads a frame waits for (they record, send or present) are
+//!   bound to the first processor of each core, the layer's list translators to the second ones,
+//!   and every other thread runs anywhere. A core's two processors share it, so two threads the
+//!   frame waits for never do. (The layout CNF shows in its panel, there also on an i7-10700K.)
+//!   Another kind of CPU gets no placement.
 //! - `free`: nothing is bound and no mask is passed on.
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
@@ -244,6 +250,8 @@ enum Mode {
     /// `fast`, with one CCD picked on a symmetric multi-CCD CPU.
     Ccd,
     Title,
+    /// The frame's threads a core each, the list translators beside them.
+    Pairs,
     Free,
 }
 
@@ -255,9 +263,10 @@ fn mode() -> Mode {
             Ok("title") => Mode::Title,
             Ok("free") => Mode::Free,
             Ok("ccd") => Mode::Ccd,
+            Ok("pairs") => Mode::Pairs,
             Ok("fast") | Err(_) => Mode::Fast,
             Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, ccd, title and free; fast is used");
+                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, ccd, title, pairs and free; fast is used");
                 Mode::Fast
             }
         };
@@ -272,6 +281,13 @@ fn mode() -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
+    if mode() == Mode::Pairs && halves().is_some() {
+        larp_gpu::on_title_frame_thread(|| bind_half(|h| h.0, Side::Title));
+        larp_gpu::on_list_thread(|| bind_half(|h| h.1, Side::Layer));
+        #[cfg(feature = "diagnostics")]
+        larp_gpu::on_report(report);
+        return;
+    }
     if bound_to().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
@@ -319,6 +335,52 @@ fn chosen() -> Option<usize> {
     Some(wanted as usize)
 }
 
+/// The fewest cores [`Mode::Pairs`] is for: with fewer, the frame's threads would wait for each
+/// other on the first processors while the second ones idle.
+const PAIRS_LEAST: usize = 6;
+
+/// The first and the second processors of `cores` (class, processors), within `allowed`; `None`
+/// unless there are [`PAIRS_LEAST`] cores of one class with two allowed processors each.
+fn split(cores: &[(u8, u64)], allowed: u64) -> Option<(usize, usize)> {
+    let class = cores.first()?.0;
+    if cores.len() < PAIRS_LEAST || cores.iter().any(|&(c, mask)| c != class || (mask & allowed).count_ones() != 2) {
+        return None;
+    }
+    let all = cores.iter().fold(0, |all, core| all | core.1);
+    let firsts = cores.iter().fold(0, |firsts, core| firsts | 1 << core.1.trailing_zeros());
+    Some((firsts as usize, (all & !firsts) as usize))
+}
+
+/// [`split`] of the host's cores, asked once.
+fn halves() -> Option<(usize, usize)> {
+    static HALVES: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    *HALVES.get_or_init(|| {
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        let halves = if get(process, &mut allowed, &mut system) == 0 { None } else { classed_cores().ok().and_then(|cores| split(&cores, allowed as u64)) };
+        match halves {
+            Some((first, second)) => tracing::info!(
+                frame = listed(first as u64),
+                lists = listed(second as u64),
+                "thread placement: LARP_CORES=pairs: the title's threads a frame waits for have a core each, the list \
+                 translators its other processor; every other thread runs anywhere"
+            ),
+            None => tracing::info!(
+                "thread placement: LARP_CORES=pairs needs {PAIRS_LEAST} cores or more, all alike, with two processors each; nothing is bound"
+            ),
+        }
+        halves
+    })
+}
+
+/// Binds the calling thread to one half of [`halves`].
+fn bind_half(half: fn((usize, usize)) -> usize, side: Side) {
+    if let Some(halves) = halves() {
+        bind_to(current_thread(), half(halves), side);
+    }
+}
+
 /// Whose a bound thread is.
 #[derive(Clone, Copy)]
 enum Side {
@@ -332,7 +394,12 @@ static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Binds `thread` to [`bound_to`]'s processors, if any.
 fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
+    if let Some(mask) = bound_to() {
+        bind_to(thread, mask, side);
+    }
+}
+
+fn bind_to(thread: *mut c_void, mask: usize, side: Side) {
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -557,7 +624,23 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+    use super::{CONSOLE_PROCESSORS, largest_cache_mask, split};
+
+    #[test]
+    fn pairs_split_each_core_and_leave_other_cpus_alone() {
+        let cores = |n: usize, class: u8| (0..n).map(|k| (class, 3u64 << (2 * k))).collect::<Vec<_>>();
+        // A 5700X3D or an i7-10700K; a 5600.
+        assert_eq!(split(&cores(8, 0), 0xffff), Some((0x5555, 0xaaaa)));
+        assert_eq!(split(&cores(6, 0), 0x0fff), Some((0x0555, 0x0aaa)));
+        // Too few cores; one processor taken from the process; no second processors; two kinds of core.
+        assert_eq!(split(&cores(4, 0), 0xff), None);
+        assert_eq!(split(&cores(8, 0), 0x7fff), None);
+        assert_eq!(split(&(0..8).map(|k| (0, 1u64 << k)).collect::<Vec<_>>(), 0xff), None);
+        let mut mixed = cores(8, 1);
+        mixed[7].0 = 0;
+        assert_eq!(split(&mixed, 0xffff), None);
+        assert_eq!(split(&[], 0xffff), None);
+    }
 
     /// A 5950X / 7950X / 9950X: two CCDs of 8 cores (16 processors) under
     /// two 32 MiB caches.
