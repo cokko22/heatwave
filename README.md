@@ -95,6 +95,7 @@ Huge thanks to everyone whose PRs, debugging, DRED/RGD captures, and hardware te
 - **Linux / SteamOS / Proton:** `@cadae`, `@r32601366`.
 - **Controls, Input, Ultrawide, UI & Localisation:** `@greedtv92`, `@IndianStalker`, `@Kassadd`, `@860776819`, `@Logard0`, `@Lynat1k`, `@Wraithstalker90`, `@H-Bole`, `@Magn-coder`, `@SheppardX`, `@Omnicrash`, `@compl3xity1337`.
 - **VODKA** and **LarpCeption** (`GPL-3.0-or-later`), from which many of the speed-ups were taken over.
+- **[larpcity/larp](https://git.larpcity.xyz/larpcity/larp)** and its contributors (`GPL-3.0`): the exact shaders for the heavy passes, the RX 6000 crash fix, no freezes while a shader is compiled, mouse fixes and many smaller processor savings.
 - **[vodka-rdna](https://git.gtahub.st/VGLALALA/vodka-rdna)** by VGLALALA and contributors (`GPL-3.0`) and **larp-more-better**: the PS5 Pro settings, the fixes for shadow rings at headlights, blurry streamed textures, flickering water, missing rain and texture shimmer, the ray query crash on RX 9000 cards (found by LiquidChrist and Vados2343), and XeSS 3x and 4x.
 - **[OptiScaler](https://github.com/optiscaler/OptiScaler)** (`GPL-3.0`), which brings Intel's XeSS frame generation.
 

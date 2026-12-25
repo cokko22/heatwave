@@ -83,6 +83,11 @@ jobs:
     permissions:
       contents: write      # the draft release
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: package/whats-new.md
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: heatwave
@@ -95,7 +100,8 @@ jobs:
           (cd release && sha256sum -c Heatwave-windows.zip.sha256)
           tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)
           title=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message | head -1)
-          cat > notes.md <<END
+          { cat package/whats-new.md; echo; } > notes.md
+          cat >> notes.md <<END
           **For the doubters: this one was built by GitHub, not on my PC.**
 
           - The [full build log]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) is public
