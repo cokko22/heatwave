@@ -8,8 +8,9 @@
 //! the gradient after ZiZc3's VI-Patch "No Dark Edges". The matchers are
 //! VODKA's, shape for shape and constant for constant. Here the switches are
 //! read from the environment once (each effect kept unless its variable is
-//! `0`/`off`) and are translation switches ([`crate::SWITCHES`]): changing one
-//! retranslates every shader once.
+//! `0`/`off`). A kept translation is keyed by the words changed in its own
+//! program ([`changes`], `by_hash::rules_for`): changing a switch makes only the
+//! programs that have the effect anew.
 //!
 //! - `LARP_DEPTH_OF_FIELD=0`: the circle of confusion each depth of field
 //!   program works out is made 0 (everything in focus).
@@ -488,6 +489,10 @@ fn ruled(native: &NativeProgram) -> bool {
 /// All are found in the program as it was.
 fn patches(native: &NativeProgram, strips: Strips) -> Vec<(usize, u32)> {
     let mut out = Vec::new();
+    if !strips.any() {
+        return out;
+    }
+    let strips = worth_a_look(native, strips);
     if !strips.any() || ruled(native) {
         return out;
     }
@@ -506,9 +511,36 @@ fn patches(native: &NativeProgram, strips: Strips) -> Vec<(usize, u32)> {
     out
 }
 
+/// What the environment asks ([`asked`]) changes in `native`: byte offset and new word.
+pub(super) fn changes(native: &NativeProgram) -> Vec<(usize, u32)> {
+    patches(native, asked())
+}
+
+/// Which of `strips` may find something in `code`, by words each of their shapes has: a look that
+/// is much cheaper than decoding, for the many programs that have none.
+fn worth_a_look(native: &NativeProgram, strips: Strips) -> Strips {
+    let (mut guard, mut at_290, mut at_118, mut vccnz, mut max, mut threshold, mut muls) = (false, false, false, false, false, false, 0);
+    for w in native.code.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) {
+        guard |= w == GUARD;
+        at_290 |= w & 0x1f_ffff == 0x290;
+        at_118 |= w & 0x1f_ffff == 0x118;
+        vccnz |= w >> 16 == 0xbf87;
+        max |= w == 0x41b8_0000;
+        threshold |= w == 0x3727_c5ac;
+        muls += u32::from(w >> 25 == 0x07 && w & 0x1ff >= 256);
+    }
+    let (ps, cs) = (native.stage == HwStage::Ps, native.stage == HwStage::Cs);
+    Strips {
+        vignette: strips.vignette && ps && guard,
+        gradient: strips.gradient && muls >= 6 && (cs || ps && at_290),
+        dof: strips.dof && max,
+        heat_haze: strips.heat_haze && (ps && at_118 && vccnz || cs && threshold),
+    }
+}
+
 /// Patches `native` with what the environment asks ([`asked`]).
 pub(super) fn apply(native: &mut NativeProgram) {
-    let found = patches(native, asked());
+    let found = changes(native);
     for &(at, word) in &found {
         native.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
     }
@@ -542,12 +574,24 @@ mod tests {
         };
         let mut found: [std::collections::BTreeMap<String, usize>; 4] = Default::default();
         let (mut at, mut programs, mut fog_tiles) = (0, 0, 0);
+        let (mut changed, mut took, mut counted) = (0, std::time::Duration::ZERO, 0usize);
+        let (part, parts) = std::env::var("LARP_LISTED_PART")
+            .ok()
+            .and_then(|v| v.split_once('/').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
+            .unwrap_or((0usize, 1usize));
         while let Some(i) = bytes[at..].windows(4).position(|w| w == b"DXBC") {
             let start = at + i;
             at = start + 4;
             let Some(size) = bytes.get(start + 24..start + 28).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else { break };
             let Some(container) = bytes.get(start..start + size) else { continue };
             let Ok(c) = crate::dxbc::Container::parse(container) else { continue };
+            // (A part of the list, "2/8": the parts can run side by side.)
+            let nth = counted;
+            counted += 1;
+            if nth % parts != part {
+                at = start + size;
+                continue;
+            }
             let name = name(container);
             let of_blur = ["DOF", "CoC", "DepthOfField", "Bokeh"].iter().any(|n| name.contains(n));
             let Ok(native) = crate::emit::translated_program(&c) else {
@@ -563,6 +607,14 @@ mod tests {
                 dof_clamps(&native).len() / 3,
                 heat_haze_patch(&native).is_some() as usize,
             ];
+            let all = Strips { vignette: true, gradient: true, dof: true, heat_haze: true };
+            let seen = worth_a_look(&native, all);
+            for (n, seen) in has.iter().zip([seen.vignette, seen.gradient, seen.dof, seen.heat_haze]) {
+                assert!(*n == 0 || seen, "{name}: has an effect the quick look misses");
+            }
+            let started = std::time::Instant::now();
+            changed += usize::from(!patches(&native, all).is_empty());
+            took += started.elapsed();
             let kept = if ruled(&native) { " LEFT AS IT IS (rule by hash)" } else { "" };
             for (n, found) in has.into_iter().zip(&mut found) {
                 if n > 0 {
@@ -574,6 +626,7 @@ mod tests {
                 println!("blur not switched off: {name}: {limit} limits of 23, {} found{kept}", has[2]);
             }
         }
+        println!("{changed} of {programs} programs change with all effects off, found in {took:?} on one thread");
         println!("{programs} programs; the fog's classifier with its bounds: {fog_tiles}");
         for (what, found) in ["vignette", "dark edges", "depth of field", "heat haze"].iter().zip(&found) {
             println!("== {what}: {} programs", found.len());

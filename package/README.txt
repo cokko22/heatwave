@@ -22,6 +22,10 @@ FIRST START
 IN THE GAME
 F9  performance panel        F10  settings menu        F7  first person
 
+SCREEN EFFECTS (Effects page)
+Depth of field, vignettes, heat haze, film grain, lens flares and motion blur, each on
+or off. Series S starts without the first ones, Series X and PS5 Pro with all of them.
+
 FRAME GENERATION (Graphics page)
 - XeSS  Intel's, through OptiScaler. 2x to 4x. Needs the FSR upscaler. Runs on any
         recent card and takes about 300 MB more of the card's memory.

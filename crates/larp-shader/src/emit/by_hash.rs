@@ -493,6 +493,16 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.bool(*every_host);
         any = true;
     }
+    // The screen effects left out (`LARP_DEPTH_OF_FIELD` ...), where this program has them
+    let stripped = program.as_ref().map(super::postfx::changes).unwrap_or_default();
+    if !stripped.is_empty() {
+        f.u64(6);
+        f.list(&stripped, |f, &(at, word)| {
+            f.usize(at);
+            f.u32(word);
+        });
+        any = true;
+    }
     // [`TABLE`], by the code's key
     let r = rules(&c);
     if r != Rules::default() {

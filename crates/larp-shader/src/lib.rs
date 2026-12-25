@@ -90,19 +90,17 @@ pub fn sources() -> &'static [&'static str] {
 }
 
 /// The switches the translation of a shader reads (`LARP_...`): part of
-/// what a kept translation was made with.
+/// what a kept translation was made with. (Not the screen effects', `emit::postfx`: they change a
+/// few programs, whose own keys say so, [`emit::rules_for`]; one switched does not make every shader anew.)
 pub const SWITCHES: &[&str] = &[
     "LARP_BRANCH_HINTS",
     "LARP_BVH_FENCES",
     "LARP_CARD_HALVES",
     "LARP_COHERENT_VIEWS",
-    "LARP_DARK_EDGES",
     "LARP_DEFER_DISCARDS",
-    "LARP_DEPTH_OF_FIELD",
     "LARP_HEAP_NONUNIFORM",
     "LARP_HEAP_ALIKE",
     "LARP_HEAP_FIRST_LANE",
-    "LARP_HEAT_HAZE",
     "LARP_HELPER_WAVES",
     "LARP_IMAGE_INT_LOAD",
     "LARP_HOIST_TABLES",
@@ -136,7 +134,6 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
     "LARP_UNIFORM_FIRST_LANE",
-    "LARP_VIGNETTE",
 ];
 
 /// The tests' program asks for the D3D12 in `D3D12` folder beside it, as `larp.exe` does (`agility.rs`): Windows 10's

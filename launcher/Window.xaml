@@ -191,6 +191,7 @@
           <StackPanel x:Name="Nav" DockPanel.Dock="Top">
             <RadioButton Style="{StaticResource Nav}" Content="Home" IsChecked="True"/>
             <RadioButton Style="{StaticResource Nav}" Content="Graphics"/>
+            <RadioButton Style="{StaticResource Nav}" Content="Effects"/>
             <RadioButton Style="{StaticResource Nav}" Content="Game settings"/>
             <RadioButton Style="{StaticResource Nav}" Content="File locations"/>
             <RadioButton Style="{StaticResource Nav}" Content="Console"/>

@@ -289,6 +289,7 @@ sealed class Launcher
         Find<TextBlock>("SheetHead").Text = tab;
         Find<TextBlock>("SheetNote").Text = running ? "These can be changed when the game is closed." : tab == "File locations" ? "" : tab == "Console" ? "What the last start from here ran with." : "Used from the next start on.";
         if (tab == "Graphics") Graphics();
+        else if (tab == "Effects") Effects();
         else if (tab == "Game settings") GameSettings();
         else if (tab == "Console") ConsolePage();
         else Locations();
@@ -440,6 +441,44 @@ sealed class Launcher
         options.Set("stream_budget", at == 0 ? "3000" : "default");
     }
 
+    /// The screen effects launch.ps1 can leave out: key in heatwave.ini, name, a word about it, and whether a Series S
+    /// goes without it unless picked here (a Series X and the PS5 Pro settings have them all).
+    static readonly string[][] Screen =
+    {
+        new[] { "effect_depth_of_field", "Depth of field", "Blurs what is out of focus, near or far", "off" },
+        new[] { "effect_vignette", "Vignette and dark edges", "Darkens the corners, the top and the bottom of the picture", "off" },
+        new[] { "effect_aim_vignette", "Vignette when aiming or fast", "Darkens the picture more while aiming or driving fast", "off" },
+        new[] { "effect_heat_haze", "Heat haze", "The air shimmers over hot ground", "off" },
+        new[] { "effect_film_grain", "Film grain", "Fine noise over the picture, as on film", "on" },
+        new[] { "effect_lens_flares", "Lens flares", "Reflections of bright lights in the lens", "on" },
+    };
+
+    string Shown(string[] effect) { return own.Get(effect[0]) ?? (Picked == 0 ? effect[3] : "on"); }
+
+    void Effects()
+    {
+        var blur = InTitle("settings.ini", true);
+        Box("All at once");
+        var now = Screen.Select(Shown).Distinct().ToArray();
+        Choices("All effects below", "Without motion blur, which has rows of its own", now.Length == 1 ? now[0] : "mixed", v =>
+        {
+            if (v == "mixed") return;
+            foreach (var e in Screen) own.Set(e[0], v == "profile" ? null : v);
+            Again();
+        }, new[] { "on|On", "off|Off", "profile|As the profile has them" }.Concat(now.Length == 1 ? new string[0] : new[] { "mixed|Mixed" }).ToArray());
+        Box("Screen effects");
+        foreach (var e in Screen)
+        {
+            var key = e[0];
+            Choices(e[1], e[2], Shown(e), v => { own.Set(key, v); Again(); }, "on|On", "off|Off");
+        }
+        Box("Motion blur");
+        if (blur == null) { Row("Motion blur", "Here after the first start of the game", new Border()); return; }
+        Setting("settings.ini", true, "motion_blur", "Motion blur", "Smears what moves fast", "default", "default|The game's own", "on|On", "off|Off");
+        Setting("settings.ini", true, "motion_blur_scale", "Strength", null, "default", "default|Default", "0.25|0.25", "0.5|0.5", "0.75|0.75", "1|1", "1.5|1.5", "2|2");
+        Setting("settings.ini", true, "motion_blur_limit", "Longest smear", null, "default", "default|Default", "4|4", "8|8", "12|12", "16|16", "24|24", "32|32");
+    }
+
     /// The tab of the F10 menu shown.
     string part = "Picture";
 
@@ -464,7 +503,7 @@ sealed class Launcher
                 var f = l.Split('\t');
                 if (f.Length < 5 || f[0] != part) continue;
                 var key = f[1];
-                if (key == "resolution" || key == "frame_rate" || key == "upscaler" || key == "upscaler_mode" || key == "frame_generation" || key == "frame_generator") continue;
+                if (key == "resolution" || key == "frame_rate" || key == "upscaler" || key == "upscaler_mode" || key == "frame_generation" || key == "frame_generator" || key.StartsWith("motion_blur")) continue;
                 var values = new[] { "default|Default" }.Concat(f[4].Split('|').Select(v => v + "|" + char.ToUpperInvariant(v[0]) + v.Substring(1))).ToArray();
                 // (The .cmd passes the sharpening itself: the launcher's own pick goes before it.)
                 if (key == "upscaler_sharpening")

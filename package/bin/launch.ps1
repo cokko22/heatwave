@@ -80,8 +80,8 @@ $env:LARP_PIPELINE_WAIT_MS = '8'
 # One that takes longer stays out of the picture for up to this long while it is compiled beside the game, where the
 # game stood still for it before (up to a second each in a tester's log). '0': as before.
 $env:LARP_PIPELINE_GRACE_MS = '3000'
-# Screen effects left out of the title's shaders (ported from VODKA; changing one retranslates once): on a Series S
-# only. A Series X and the PS5 Pro settings keep the game's own look.
+# Screen effects left out (ported from VODKA; one switched makes the few shaders that have it anew): on a Series S
+# only. A Series X and the PS5 Pro settings keep the game's own look. The launcher's Effects page goes before these.
 $effects = if ($SeriesS) { '0' } else { '1' }
 $env:LARP_DEPTH_OF_FIELD = $effects
 $env:LARP_VIGNETTE = $effects
@@ -171,8 +171,17 @@ foreach ($pair in ($Set -split ';' | Where-Object { $_.Trim() })) {
 $generator = ''; $rate = '2x'; $menu = $false
 if (Test-Path -LiteralPath $own) {
     $picks = @{ upscaler = 'LARP_UPSCALER'; upscaler_quality = 'LARP_UPSCALER_SCALE'; sharpening = 'LARP_SHARPENING'; world_fps = 'LARP_WORLD_FPS'; fsr_version = 'LARP_FSR_VERSION'; frame_generation = ''; frame_generation_rate = '' }
+    # The Effects page: which of the program's switches each row is. (The vignette and the dark edges go together: the
+    # program leaves both out for either.)
+    $shown = @{ depth_of_field = @('LARP_DEPTH_OF_FIELD'); vignette = @('LARP_VIGNETTE', 'LARP_DARK_EDGES'); aim_vignette = @('LARP_AIM_VIGNETTE')
+        heat_haze = @('LARP_HEAT_HAZE'); film_grain = @('LARP_FILM_GRAIN'); lens_flares = @('LARP_LENS_FLARES') }
     foreach ($line in Get-Content -LiteralPath $own -Encoding UTF8) {
         if ($line -match '^\s*optiscaler\s*=\s*on\s*$') { $menu = $true; continue }
+        if ($line -match '^\s*effect_(\w+)\s*=\s*(on|off)\s*$' -and $shown[$Matches[1]]) {
+            foreach ($name in $shown[$Matches[1]]) { Set-Item -Path "env:$name" -Value $(if ($Matches[2] -eq 'on') { '1' } else { '0' }) }
+            Write-Host "effect: $($Matches[1].Replace('_', ' ')) $($Matches[2]) (launcher)"
+            continue
+        }
         if ($line -match '^\s*(upscaler|upscaler_quality|sharpening|world_fps|fsr_version|frame_generation|frame_generation_rate)\s*=\s*(.+?)\s*$') {
             if ($Matches[1] -eq 'frame_generation') { $generator = $Matches[2].ToLowerInvariant(); continue }
             if ($Matches[1] -eq 'frame_generation_rate') { $rate = $Matches[2]; continue }
