@@ -1,0 +1,38 @@
+HEATWAVE
+========
+Runs an Xbox Series title on a Windows PC from files you supply.
+This package holds NO game files: you need your own copy of the game.
+It is not made, endorsed or supported by the game's developer or publisher.
+
+WHAT YOU NEED
+- Windows 10 or 11, 64 bit
+- A processor with AVX2 (nearly every one since 2015) and 16 GB of memory or more
+- A DirectX 12 card with ray tracing and 8 GB. Made and tested on an AMD Radeon
+  RX 6650 XT; other cards may have problems.
+
+FIRST START
+1. Extract the zip anywhere but inside the game's folder.
+2. Start Heatwave.exe. Under File locations, pick the game's folder.
+3. Under Graphics, pick Series S (8 GB or less) or Series X (more).
+4. Press Play. The first start compiles the game's shaders with a counter at the
+   top of the window. It takes about 15 minutes: let it finish. Later starts are quick.
+
+IN THE GAME
+F9  performance panel        F10  settings menu        F7  first person
+
+FRAME GENERATION (Graphics page)
+- XeSS  Intel's, through OptiScaler. 2x. Needs the FSR upscaler. Runs on any
+        recent card and takes about 300 MB more of the card's memory.
+        OptiScaler is loaded only while this is picked.
+- FSR   AMD's. 2x.
+- MVFG  Heatwave's own, for any card. 2x to 4x.
+- DLSS  NVIDIA's own files are not in this package. If you have them, put
+        nvngx_dlss.dll and nvngx_dlssg.dll in bin\dlss and it can be picked.
+
+YOUR SAVES are in data\. Do not delete that folder.
+
+LICENCE
+Heatwave is free software, GPL-3.0-or-later (licenses\Heatwave-GPL-3.0.txt). It is
+based on VIctory, larp, VODKA and LarpCeption. Its source is in
+heatwave-source.zip. The other programs' licences are in licenses\, and
+licenses\THIRD-PARTY.txt says what each file is.

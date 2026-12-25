@@ -1,0 +1,220 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Heatwave" Width="1120" Height="700" WindowStyle="None" ResizeMode="CanMinimize"
+        WindowStartupLocation="CenterScreen" Background="#191919" FontFamily="Segoe UI" FontSize="14"
+        Foreground="#FFFFFF" UseLayoutRounding="True" SnapsToDevicePixels="True">
+  <Window.Resources>
+    <SolidColorBrush x:Key="Bg" Color="#191919"/>
+    <SolidColorBrush x:Key="Panel" Color="#212121"/>
+    <SolidColorBrush x:Key="Field" Color="#242424"/>
+    <SolidColorBrush x:Key="Line" Color="#2E2E2E"/>
+    <SolidColorBrush x:Key="Muted" Color="#8E8E8E"/>
+    <SolidColorBrush x:Key="Accent" Color="#0F65F2"/>
+    <SolidColorBrush x:Key="Soft" Color="#E2F9C9"/>
+    <SolidColorBrush x:Key="Warm" Color="#191919"/>
+    <SolidColorBrush x:Key="Blue" Color="#0F65F2"/>
+
+    <Style x:Key="Focus"><Setter Property="Control.Template"><Setter.Value><ControlTemplate>
+      <Rectangle Margin="1" Stroke="#E2F9C9" StrokeThickness="1" RadiusX="2" RadiusY="2"/></ControlTemplate></Setter.Value></Setter></Style>
+
+    <Style x:Key="Win" TargetType="Button">
+      <Setter Property="Focusable" Value="False"/><Setter Property="Foreground" Value="#C9D2DF"/><Setter Property="Tag" Value="#33FFFFFF"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border x:Name="b" Width="46" Height="32" Background="Transparent"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+        <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True">
+          <Setter TargetName="b" Property="Background" Value="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}"/><Setter Property="Foreground" Value="White"/></Trigger></ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+
+    <Style x:Key="Nav" TargetType="RadioButton">
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="GroupName" Value="nav"/>
+      <Setter Property="Foreground" Value="#9A9A9A"/><Setter Property="FontFamily" Value="Bahnschrift, Segoe UI"/><Setter Property="FontSize" Value="15"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+        <Border x:Name="b" Height="46" Background="Transparent" BorderBrush="Transparent" BorderThickness="3,0,0,0" Padding="21,0,0,0">
+          <ContentPresenter VerticalAlignment="Center"/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="#FFFFFF"/></Trigger>
+          <Trigger Property="IsChecked" Value="True"><Setter Property="Foreground" Value="#FFFFFF"/><Setter TargetName="b" Property="BorderBrush" Value="#0F65F2"/><Setter TargetName="b" Property="Background" Value="#262626"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+
+    <!-- The parts of one page, side by side: a line under the one shown. -->
+    <Style x:Key="Tab" TargetType="RadioButton">
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Foreground" Value="#9A9A9A"/><Setter Property="FontFamily" Value="Bahnschrift, Segoe UI"/><Setter Property="FontSize" Value="16"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+        <Border x:Name="b" Background="Transparent" BorderBrush="Transparent" BorderThickness="0,0,0,2" Padding="0,6,0,9"><ContentPresenter/></Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="#FFFFFF"/></Trigger>
+          <Trigger Property="IsChecked" Value="True"><Setter Property="Foreground" Value="#FFFFFF"/><Setter TargetName="b" Property="BorderBrush" Value="#0F65F2"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+
+    <Style x:Key="Profile" TargetType="RadioButton">
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Foreground" Value="#8E8E8E"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+        <Border x:Name="b" Background="Transparent" BorderBrush="#2E2E2E" BorderThickness="0,0,0,2" Padding="0,6,0,10">
+          <StackPanel>
+            <TextBlock Text="{TemplateBinding Content}" FontFamily="Bahnschrift, Segoe UI" FontSize="18" FontWeight="Bold"/>
+            <TextBlock Text="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" FontSize="12" Foreground="#8E8E8E" Margin="0,4,0,0" TextWrapping="Wrap"/>
+          </StackPanel>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="#FFFFFF"/></Trigger>
+          <Trigger Property="IsChecked" Value="True"><Setter Property="Foreground" Value="#FFFFFF"/><Setter TargetName="b" Property="BorderBrush" Value="#0F65F2"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.55"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+
+    <Style x:Key="Btn" TargetType="Button">
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Foreground" Value="#FFFFFF"/>
+      <Setter Property="FontFamily" Value="Bahnschrift, Segoe UI"/><Setter Property="Height" Value="36"/><Setter Property="Padding" Value="16,0"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border x:Name="b" CornerRadius="2" Padding="{TemplateBinding Padding}" Background="{StaticResource Field}" BorderBrush="#3D3D3D" BorderThickness="1"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="{StaticResource Accent}"/><Setter Property="Foreground" Value="{StaticResource Soft}"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+
+    <Style x:Key="Play" TargetType="Button" BasedOn="{StaticResource Btn}">
+      <Setter Property="Height" Value="56"/><Setter Property="FontFamily" Value="Bahnschrift, Segoe UI"/>
+      <Setter Property="FontSize" Value="20"/><Setter Property="FontWeight" Value="Bold"/><Setter Property="Foreground" Value="#FFFFFF"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border x:Name="b" CornerRadius="28" Padding="8,0" Background="#0F65F2">
+          <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#2B78F6"/></Trigger>
+          <Trigger Property="Tag" Value="busy"><Setter TargetName="b" Property="Background" Value="#191919"/><Setter Property="Foreground" Value="#2B78F6"/></Trigger>
+          <Trigger Property="Tag" Value="off"><Setter TargetName="b" Property="Background" Value="#2E2E2E"/><Setter Property="Foreground" Value="#8E8E8E"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+
+    <Style x:Key="Second" TargetType="Button" BasedOn="{StaticResource Btn}">
+      <Setter Property="Height" Value="56"/><Setter Property="FontFamily" Value="Bahnschrift, Segoe UI"/><Setter Property="FontSize" Value="15"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border x:Name="b" CornerRadius="28" Padding="26,0" Background="#B0191919" BorderBrush="#59E2F9C9" BorderThickness="1"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="#E2F9C9"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+
+    <Style x:Key="Link" TargetType="Button">
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Foreground" Value="{StaticResource Soft}"/>
+      <Setter Property="HorizontalAlignment" Value="Left"/><Setter Property="Margin" Value="0,12,0,0"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <TextBlock x:Name="t" Text="{TemplateBinding Content}" Background="Transparent"/>
+        <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="t" Property="TextDecorations" Value="Underline"/></Trigger></ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+
+    <!-- A thin dark scroll bar: only the part that moves. -->
+    <Style TargetType="ScrollBar">
+      <Setter Property="Width" Value="8"/><Setter Property="MinWidth" Value="8"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ScrollBar">
+        <Track x:Name="PART_Track" IsDirectionReversed="True">
+          <Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border CornerRadius="4" Background="#3D3D3D" Margin="1,0"/></ControlTemplate></Thumb.Template></Thumb></Track.Thumb>
+        </Track>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+
+    <Style TargetType="ComboBoxItem">
+      <Setter Property="Foreground" Value="#FFFFFF"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBoxItem">
+        <Border x:Name="b" Padding="11,7" Background="Transparent"><ContentPresenter/></Border>
+        <ControlTemplate.Triggers><Trigger Property="IsHighlighted" Value="True"><Setter TargetName="b" Property="Background" Value="{StaticResource Warm}"/><Setter Property="Foreground" Value="{StaticResource Soft}"/></Trigger></ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+
+    <Style TargetType="ComboBox">
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Foreground" Value="#FFFFFF"/>
+      <Setter Property="MinWidth" Value="180"/><Setter Property="Height" Value="36"/><Setter Property="MaxDropDownHeight" Value="300"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBox">
+        <Grid>
+          <ToggleButton Focusable="False" ClickMode="Press" IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+            <ToggleButton.Template><ControlTemplate TargetType="ToggleButton">
+              <Border x:Name="b" CornerRadius="2" Background="#242424" BorderBrush="#3D3D3D" BorderThickness="1">
+                <Path Data="M0,0 L4,4 L8,0" Stroke="#8E8E8E" StrokeThickness="1.4" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,13,0"/></Border>
+              <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="#0F65F2"/></Trigger></ControlTemplate.Triggers>
+            </ControlTemplate></ToggleButton.Template>
+          </ToggleButton>
+          <ContentPresenter Content="{TemplateBinding SelectionBoxItem}" IsHitTestVisible="False" Margin="12,0,32,1" VerticalAlignment="Center"/>
+          <Popup IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True" Focusable="False">
+            <Border Background="#242424" BorderBrush="#3D3D3D" BorderThickness="1" CornerRadius="2" Margin="0,3,0,3" Padding="0,4"
+                    MinWidth="{TemplateBinding ActualWidth}" MaxHeight="{TemplateBinding MaxDropDownHeight}">
+              <ScrollViewer VerticalScrollBarVisibility="Auto"><ItemsPresenter/></ScrollViewer>
+            </Border>
+          </Popup>
+        </Grid>
+        <ControlTemplate.Triggers><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger></ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+  </Window.Resources>
+
+  <Grid>
+    <DockPanel>
+      <Border x:Name="Rail" DockPanel.Dock="Left" Width="205" Background="{StaticResource Bg}" BorderBrush="#2E2E2E" BorderThickness="0,0,1,0">
+        <StackPanel>
+          <StackPanel Orientation="Horizontal" Margin="22,36,0,26">
+            <Image x:Name="Logo" Width="36" Height="36" VerticalAlignment="Center" Margin="0,0,12,0" RenderOptions.BitmapScalingMode="HighQuality"/>
+            <TextBlock x:Name="Brand" Text="HEATWAVE" FontFamily="Bahnschrift, Segoe UI" FontWeight="Bold" FontSize="21" VerticalAlignment="Center"/>
+          </StackPanel>
+          <StackPanel x:Name="Nav">
+            <RadioButton Style="{StaticResource Nav}" Content="Home" IsChecked="True"/>
+            <RadioButton Style="{StaticResource Nav}" Content="Graphics"/>
+            <RadioButton Style="{StaticResource Nav}" Content="Game settings"/>
+            <RadioButton Style="{StaticResource Nav}" Content="File locations"/>
+            <RadioButton Style="{StaticResource Nav}" Content="Console"/>
+          </StackPanel>
+        </StackPanel>
+      </Border>
+
+      <Grid>
+        <!-- The picture, and under it the row that starts things; the line between them fills up while something goes on. -->
+        <Grid x:Name="Home">
+          <Image x:Name="Scene" Stretch="UniformToFill" HorizontalAlignment="Right" RenderOptions.BitmapScalingMode="HighQuality"/>
+          <Rectangle VerticalAlignment="Bottom" Height="300"><Rectangle.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#00191919"/><GradientStop Color="#80191919" Offset="0.55"/><GradientStop Color="#E0191919" Offset="1"/></LinearGradientBrush></Rectangle.Fill></Rectangle>
+          <StackPanel VerticalAlignment="Bottom" Margin="44,0,44,36">
+            <Image x:Name="Title" Width="478.0" Height="100.0" HorizontalAlignment="Left" Margin="-15,0,0,12" RenderOptions.BitmapScalingMode="HighQuality" AutomationProperties.Name="Heatwave"/>
+            <DockPanel>
+              <StackPanel x:Name="Setup" DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center"/>
+              <Button x:Name="Play" Style="{StaticResource Play}" IsDefault="True" Width="196" FontSize="22" HorizontalAlignment="Left" Content="Play"/>
+              <Button x:Name="Warm" Style="{StaticResource Second}" HorizontalAlignment="Left" Width="196" FontSize="19" Margin="14,0,0,0" Content="Compile shaders"/>
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="18,0,0,0">
+                <Ellipse x:Name="Dot" Width="10" Height="10" VerticalAlignment="Center" Margin="0,1,10,0"/>
+                <TextBlock x:Name="Says" FontSize="17" FontWeight="SemiBold"/>
+              </StackPanel>
+            </DockPanel>
+            <TextBlock x:Name="More" FontSize="14" Foreground="#C4C4C4" Margin="0,12,0,0" TextTrimming="CharacterEllipsis"/>
+            <Grid Height="3" Margin="0,8,0,0" Background="#1FFFFFFF"><Rectangle x:Name="Part" HorizontalAlignment="Left" Width="0" Fill="{StaticResource Blue}"/></Grid>
+          </StackPanel>
+        </Grid>
+
+        <ScrollViewer x:Name="Sheet" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Margin="0,32,0,0" Padding="32,0,0,0">
+          <StackPanel HorizontalAlignment="Left" Width="835" Margin="0,0,0,36">
+            <TextBlock x:Name="SheetHead" FontFamily="Bahnschrift, Segoe UI" FontSize="32" FontWeight="Bold"/>
+            <TextBlock x:Name="SheetNote" FontSize="13" Foreground="{StaticResource Muted}" Margin="0,0,0,2" TextWrapping="Wrap"/>
+            <StackPanel x:Name="Boxes"/>
+          </StackPanel>
+        </ScrollViewer>
+
+        <Border x:Name="Toast" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="22" MaxWidth="560" CornerRadius="2" Background="#212121" BorderBrush="#0F65F2" BorderThickness="0,0,0,2" Padding="18,12">
+          <TextBlock x:Name="ToastText" TextWrapping="Wrap"/>
+        </Border>
+      </Grid>
+    </DockPanel>
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
+      <Button x:Name="Min" Style="{StaticResource Win}" ToolTip="Minimize" AutomationProperties.Name="Minimize"><Rectangle Width="10" Height="1" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/></Button>
+      <Button x:Name="Shut" Style="{StaticResource Win}" Tag="#E81123" ToolTip="Close" AutomationProperties.Name="Close"><Path Data="M0,0 L8,8 M8,0 L0,8" StrokeThickness="1.2" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/></Button>
+    </StackPanel>
+  </Grid>
+</Window>

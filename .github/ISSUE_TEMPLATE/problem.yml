@@ -1,0 +1,30 @@
+name: Something does not work
+description: A crash, a wrong picture, or a setup problem
+body:
+  - type: markdown
+    attributes:
+      value: Please do not post game files, links to them, or where to get them.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens
+      description: And what you did just before.
+    validations:
+      required: true
+  - type: input
+    id: pc
+    attributes:
+      label: Your PC
+      placeholder: Graphics card and driver version, processor, memory, Windows 10 or 11
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Graphics profile
+      options: [Series S, Series X]
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Run bin\larp.exe zip-logs in Heatwave's folder and drag the zip from logs\ here. Your Windows user name is taken out of it.

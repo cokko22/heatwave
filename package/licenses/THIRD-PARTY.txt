@@ -1,0 +1,14 @@
+Files in this package made by others, passed on unmodified:
+
+bin\fsr\*                       AMD FidelityFX SDK. AMD-FidelityFX.md
+bin\optiscaler\OptiScaler.dll   OptiScaler 0.9.5, GPL-3.0. OptiScaler-GPL-3.0.txt
+                                Source: https://github.com/optiscaler/OptiScaler/releases
+bin\optiscaler\libxe*.dll       Intel XeSS SDK 3.0.2. Intel-XeSS.txt
+bin\optiscaler\fakenvapi.dll    fakenvapi 1.4.1, MIT. fakenvapi-MIT.txt
+bin\D3D12\D3D12Core.dll         Microsoft DirectX 12 Agility SDK, redistributable
+bin\msvcp140.dll, vcruntime*    Microsoft Visual C++ runtime, redistributable
+
+Built into bin\larp.exe:
+D3D12 Memory Allocator          D3D12MemoryAllocator.txt, D3D12MemoryAllocator-notices.txt
+NVIDIA Image Scaling            NVIDIA-Image-Scaling.txt
+libdeflate 1.27                 libdeflate.txt
