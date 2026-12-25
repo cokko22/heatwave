@@ -1,6 +1,7 @@
 # Builds the release from the source in this repository, in the open: every step is in the log.
 #
-# A push to main builds and keeps the result with the run for a while. A tag "v..." also makes a draft release.
+# A push to main builds and keeps the result with the run for a while. A tag "v..." or "release-..." also makes a draft
+# release, named by the tag's message.
 # The files are stamped with where they come from. To check a download:
 #   gh attestation verify HeatwaveSetup.exe --repo cokko22/heatwave
 name: Build
@@ -9,7 +10,7 @@ run-name: "Built by GitHub from the public source, for the doubters (${{ github.
 on:
   push:
     branches: [main]
-    tags: ['v*']
+    tags: ['v*', 'release-*']
     paths-ignore: ['**.md', 'docs/**', '.github/ISSUE_TEMPLATE/**']
   workflow_dispatch:
 
@@ -76,7 +77,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/')
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -92,6 +93,8 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           (cd release && sha256sum -c Heatwave-windows.zip.sha256)
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)
+          title=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message | head -1)
           cat > notes.md <<END
           **For the doubters: this one was built by GitHub, not on my PC.**
 
@@ -108,4 +111,4 @@ jobs:
           $(cd release && sha256sum *)
           \`\`\`
           END
-          gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft --notes-file notes.md --title "Heatwave $TAG (built by GitHub)"
+          gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft --notes-file notes.md --title "$title"
