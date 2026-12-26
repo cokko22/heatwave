@@ -807,13 +807,26 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`].
+///
+/// Four sums beside each other, two words at a time: one after the other, each of the 28 words waited for
+/// the multiplication of the one before it, for every view the title makes (2.6 ms of its threads' time a
+/// frame, 2026-12-26).
 fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
+    const BY: [u64; 4] = [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F, 0xD6E8_FEB8_6659_FD93, 0xFF51_AFD7_ED55_8CCD];
+    let mut sums = [u64::from(shape.0) ^ BY[1], BY[2], BY[3], BY[0]];
+    let pair = |words: &[u32; 14], i: usize| u64::from(words[2 * i]) | u64::from(words[2 * i + 1]) << 32;
+    let mut take = |k: usize, v: u64| {
+        let s = (sums[k] ^ v).wrapping_mul(BY[k]);
+        sums[k] = s ^ s >> 32;
+    };
+    for i in 0..7 {
+        take(i % 2, pair(&shape.1, i));
+        take(2 + i % 2, pair(&shape.2, i));
     }
-    h
+    let [a, b, c, d] = sums;
+    let h = (a ^ b.rotate_left(17)).wrapping_mul(BY[0]) ^ (c ^ d.rotate_left(29)).wrapping_mul(BY[1]);
+    let h = (h ^ h >> 32).wrapping_mul(BY[2]);
+    h ^ h >> 29
 }
 
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
@@ -2171,7 +2184,76 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_placed_desc, shape_of};
+    use super::{SHAPE_NUMBERS_KEPT, SHAPES, Shape, normalize_placed_desc, shape_hash, shape_of};
+
+    /// Shapes as the title's are, that differ in a word or two (sizes, formats, levels, kind).
+    fn shapes() -> Vec<Shape> {
+        let mut out = Vec::new();
+        for kind in [false, true] {
+            for format in 0..12u32 {
+                for size in 4..14 {
+                    for level in 0..6 {
+                        let mut resource = [0u32; 14];
+                        (resource[0], resource[4], resource[6], resource[7], resource[8]) = (3, 1 << size, 1 << size, 1 | (14 - level) << 16, 28 + format);
+                        let mut rest = [0u32; 14];
+                        (rest[0], rest[1], rest[2], rest[4], rest[5]) = (28 + format, 4, 0x1688, level, u32::MAX);
+                        out.push((kind, resource, rest));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn shapes_that_differ_in_a_word_lie_apart() {
+        let all = shapes();
+        let hashes: std::collections::HashSet<u64> = all.iter().map(shape_hash).collect();
+        assert_eq!(hashes.len(), all.len());
+        // Every single bit of a shape moves its hash, at both ends of it.
+        let base = all[77];
+        for bit in 0..28 * 32 {
+            let mut other = base;
+            let word = bit / 32;
+            if word < 14 { other.1[word] ^= 1 << (bit % 32) } else { other.2[word - 14] ^= 1 << (bit % 32) }
+            let differs = shape_hash(&other) ^ shape_hash(&base);
+            assert!(differs & 0xffff != 0 && differs >> 48 != 0, "bit {bit}: {differs:#x}");
+        }
+        // As evenly as chance would have it, over the threads' places and the index's.
+        for (places, at) in [
+            (SHAPE_NUMBERS_KEPT, (|h| h as usize % SHAPE_NUMBERS_KEPT) as fn(u64) -> usize),
+            (SHAPES * 2, |h| (h >> (64 - (SHAPES * 2).trailing_zeros())) as usize),
+        ] {
+            let taken = all.iter().map(|s| at(shape_hash(s))).collect::<std::collections::HashSet<_>>().len() as f64;
+            let chance = places as f64 * (1.0 - (-(all.len() as f64) / places as f64).exp());
+            assert!(taken > chance * 0.93, "{taken} of {places} places, {chance:.0} by chance");
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_a_shapes_number_costs() {
+        let old = |shape: &Shape| {
+            let mut h = u64::from(shape.0);
+            for &word in shape.1.iter().chain(&shape.2) {
+                h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                h ^= h >> 29;
+            }
+            h
+        };
+        let all = shapes();
+        for (name, hash) in [("one after the other", &old as &dyn Fn(&Shape) -> u64), ("four beside each other", &shape_hash)] {
+            let mut took: Vec<f64> = (0..200)
+                .map(|_| {
+                    let at = std::time::Instant::now();
+                    std::hint::black_box(all.iter().fold(0, |x, s| x ^ hash(std::hint::black_box(s))));
+                    at.elapsed().as_nanos() as f64 / all.len() as f64
+                })
+                .collect();
+            took.sort_by(f64::total_cmp);
+            println!("{name}: {:.1} ns a shape", took[100]);
+        }
+    }
 
     #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {

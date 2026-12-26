@@ -16,7 +16,11 @@
 //!   bottom and sides) white, which is its default;
 //! - the film grain: `postfx_noise` 0, which is its default (what the title
 //!   itself has where no time of day gives it one);
-//! - the lens flares: `postfx_lens_flares_intensity` 0.
+//! - the lens flares: `postfx_lens_flares_intensity` 0;
+//! - the chromatic aberration: `chrom_aberration_coeff` and `chrom_aberration_coeff2` 0, their defaults.
+//!
+//! And made weaker or stronger: the bloom (`postfx_intensity_bloom`, `LARP_BLOOM`), what the picture's last
+//! step (`PS_Composite`) multiplies the blurred bright parts by before it adds them.
 //!
 //! How a variable's index is known: the title's table of them (0x1465d9a20,
 //! 24 bytes a variable: its index, its name's hash, its default) has the
@@ -25,7 +29,7 @@
 //! watched in game with their rows off, which their rows say.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use larp_loader::callhook::{self, Regs};
 
@@ -59,6 +63,32 @@ const VIGNETTE: &[Neutral] = &[
 const FILM_GRAIN: &[Neutral] = &[(0x28f, 1, 0.0)];
 /// `postfx_lens_flares_intensity`.
 const LENS_FLARES: &[Neutral] = &[(0x33c, 1, 0.0)];
+/// `chrom_aberration_coeff` and `chrom_aberration_coeff2`.
+const CHROMATIC_ABERRATION: &[Neutral] = &[(0x336, 2, 0.0)];
+
+/// `postfx_intensity_bloom`: its hash (0x288 in the title's table) is that name's, and the builder reads
+/// it itself (0x14162f074).
+const BLOOM: usize = 0x288;
+/// How much of the title's bloom is drawn, as `f32` bits: 1 all, 0 none.
+static BLOOM_SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+/// `LARP_BLOOM`'s number: 0 to 4; anything else is 1, the title's own.
+fn bloom_asked(value: Option<&str>) -> f32 {
+    value.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| (0.0..=4.0).contains(v)).unwrap_or(1.0)
+}
+
+/// Writes the title's value at `index` times `scale`, keeping what was there.
+///
+/// # Safety
+/// `values` holds `index`.
+unsafe fn scale_value(values: *mut f32, index: usize, scale: f32, saved: &mut Vec<(usize, f32)>) {
+    // SAFETY: the caller's array.
+    unsafe {
+        let was = values.add(index).read();
+        saved.push((index, was));
+        values.add(index).write(was * scale);
+    }
+}
 
 /// A screen effect of the title's with a row of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,10 +96,11 @@ pub enum Effect {
     Vignette,
     FilmGrain,
     LensFlares,
+    ChromaticAberration,
 }
 
 impl Effect {
-    pub const ALL: [Effect; 3] = [Effect::Vignette, Effect::FilmGrain, Effect::LensFlares];
+    pub const ALL: [Effect; 4] = [Effect::Vignette, Effect::FilmGrain, Effect::LensFlares, Effect::ChromaticAberration];
 
     /// The variables that leave it out, and their values.
     const fn neutral(self) -> &'static [Neutral] {
@@ -77,12 +108,13 @@ impl Effect {
             Effect::Vignette => VIGNETTE,
             Effect::FilmGrain => FILM_GRAIN,
             Effect::LensFlares => LENS_FLARES,
+            Effect::ChromaticAberration => CHROMATIC_ABERRATION,
         }
     }
 }
 
 /// Whether each effect is left out, by its place in [`Effect::ALL`].
-static OFF: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
+static OFF: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static RETURN_STUB: AtomicUsize = AtomicUsize::new(0);
 
@@ -117,7 +149,7 @@ pub fn is_off(effect: Effect) -> bool {
 
 /// The effects of `off` (by their place in [`Effect::ALL`]) that are left
 /// out.
-fn left_out(off: [bool; 3]) -> impl Iterator<Item = Effect> {
+fn left_out(off: [bool; 4]) -> impl Iterator<Item = Effect> {
     Effect::ALL.into_iter().filter(move |&e| off[e as usize])
 }
 
@@ -186,7 +218,8 @@ unsafe extern "C" fn building(regs: *mut Regs) {
     let base = BASE.load(Ordering::Acquire);
     let values = (base + VALUES) as *mut f32;
     let stub = RETURN_STUB.load(Ordering::Acquire);
-    if off == [false; 3] || stub == 0 {
+    let bloom = f32::from_bits(BLOOM_SCALE.load(Ordering::Acquire));
+    if (off == [false; 4] && bloom == 1.0) || stub == 0 {
         return;
     }
     UNDER_WAY.with_borrow_mut(|under_way| {
@@ -196,6 +229,9 @@ unsafe extern "C" fn building(regs: *mut Regs) {
         unsafe {
             for effect in left_out(off) {
                 neutralise(values, effect.neutral(), &mut under_way.values);
+            }
+            if bloom != 1.0 {
+                scale_value(values, BLOOM, bloom, &mut under_way.values);
             }
             if off[Effect::Vignette as usize] {
                 under_way.vignettes = Some(VIGNETTE_TABLES.map(|table| drop_vignettes((base + table) as *mut u8)));
@@ -234,12 +270,18 @@ fn env_off(name: &str) -> bool {
 /// The effects from the environment (ours; upstream reads its settings
 /// menu): `LARP_VIGNETTE=0` or `LARP_DARK_EDGES=0` the vignette, the
 /// vignettes asked for and the screen gradient; `LARP_FILM_GRAIN=0` and
-/// `LARP_LENS_FLARES=0` theirs. True if any is off.
+/// `LARP_LENS_FLARES=0` theirs, `LARP_CHROMATIC_ABERRATION=0` its own; `LARP_BLOOM=0.5` half the bloom. True if any is not the title's own.
 pub fn from_env() -> bool {
     set(Effect::Vignette, env_off("LARP_VIGNETTE") || env_off("LARP_DARK_EDGES"));
     set(Effect::FilmGrain, env_off("LARP_FILM_GRAIN"));
     set(Effect::LensFlares, env_off("LARP_LENS_FLARES"));
-    Effect::ALL.into_iter().any(is_off)
+    set(Effect::ChromaticAberration, env_off("LARP_CHROMATIC_ABERRATION"));
+    let bloom = bloom_asked(std::env::var("LARP_BLOOM").ok().as_deref());
+    BLOOM_SCALE.store(bloom.to_bits(), Ordering::Release);
+    if bloom != 1.0 {
+        tracing::info!(bloom, "screen effects: the title's bloom times this (LARP_BLOOM)");
+    }
+    bloom != 1.0 || Effect::ALL.into_iter().any(is_off)
 }
 
 /// Redirects the call that builds the post-processing settings, if the image
@@ -317,6 +359,26 @@ mod tests {
         // table of variables has them.
         assert_eq!(Effect::FilmGrain.neutral(), &[(0x28f, 1, 0.0)]);
         assert_eq!(Effect::LensFlares.neutral(), &[(0x33c, 1, 0.0)]);
+        assert_eq!(Effect::ChromaticAberration.neutral(), &[(0x336, 2, 0.0)]);
+    }
+
+    #[test]
+    fn the_bloom_is_scaled_and_comes_back() {
+        let before = values();
+        let (mut now, mut saved) = (before.clone(), Vec::new());
+        // SAFETY: an array holding every index named.
+        unsafe { scale_value(now.as_mut_ptr(), BLOOM, 0.5, &mut saved) };
+        assert_eq!((0..now.len()).filter(|&i| now[i] != before[i]).collect::<Vec<_>>(), [BLOOM]);
+        assert_eq!(now[BLOOM], before[BLOOM] * 0.5);
+        // SAFETY: as above.
+        unsafe { put_back(now.as_mut_ptr(), &mut saved) };
+        assert_eq!(now, before);
+        for effect in Effect::ALL {
+            assert!(effect.neutral().iter().all(|&(first, count, _)| !(first..first + count).contains(&BLOOM)));
+        }
+        for (said, is) in [(None, 1.0), (Some("0"), 0.0), (Some(" 0.25 "), 0.25), (Some("2"), 2.0), (Some("-1"), 1.0), (Some("NaN"), 1.0), (Some("9"), 1.0), (Some("x"), 1.0)] {
+            assert_eq!(bloom_asked(said), is, "{said:?}");
+        }
     }
 
     #[test]
@@ -324,7 +386,7 @@ mod tests {
         let before = values();
         let mut now = before.clone();
         let mut saved = Vec::new();
-        let off = [true, false, true];
+        let off = [true, false, true, false];
         assert_eq!(left_out(off).collect::<Vec<_>>(), [Effect::Vignette, Effect::LensFlares]);
         for effect in left_out(off) {
             // SAFETY: an array holding every index named.
@@ -335,7 +397,7 @@ mod tests {
         // SAFETY: as above.
         unsafe { put_back(now.as_mut_ptr(), &mut saved) };
         assert_eq!(now, before);
-        assert_eq!(left_out([false; 3]).count(), 0, "nothing is left out by default");
+        assert_eq!(left_out([false; 4]).count(), 0, "nothing is left out by default");
     }
 
     #[test]

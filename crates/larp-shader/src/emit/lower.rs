@@ -10332,8 +10332,19 @@ impl<'a> Lower<'a> {
         let top = self.s.m.i32(31);
         let flag = self.s.m.bin(c, Bin::LShr, entry, top);
         let in_heap = self.s.m.cmp(c, pred::NE, flag, zero);
-        let heap_view = self.s.m.i32(super::shader::heap_view_slot());
-        let slot = self.s.m.select(c, in_heap, heap_view, entry);
+        let slot = match super::shader::heap_view_last() {
+            // The heap view is above every slot a list names: a word with the flag, far above it, is
+            // held to it, and the word needs no second hold to stay inside the heap.
+            Some(last) => {
+                let last = self.s.m.i32(last);
+                let i32t = self.s.t.i32;
+                self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[entry, last])
+            }
+            None => {
+                let heap_view = self.s.m.i32(super::shader::heap_view_slot());
+                self.s.m.select(c, in_heap, heap_view, entry)
+            }
+        };
         // (The shift drops the flag: offsets are below 2^32 bytes.)
         let four = self.s.m.i32(4);
         let offset = self.s.m.bin(c, Bin::Shl, entry, four);
@@ -10707,8 +10718,20 @@ impl<'a> Lower<'a> {
         if !self.through_tables(src, false) {
             return self.shift_at(index);
         }
-        let (in_heap, _, offset) = self.in_heap(index);
-        let shift = self.shift_at(index);
+        let (in_heap, slot, offset) = self.in_heap(index);
+        // A list names a raw view by a slot whose last two bits are the dwords it begins early by
+        // (larp-gpu `descriptor::stage::class`): no table is read. (The table says the same, for the
+        // replacement programs and for the title's own slots.)
+        if super::shader::heap_view_last().is_some() && !table_direct() && self.through_tables(src, true) {
+            let c = self.cur;
+            let (three, two) = (self.s.m.i32(3), self.s.m.i32(2));
+            let dwords = self.s.m.bin(c, Bin::And, index, three);
+            let shift = self.s.m.bin(c, Bin::Shl, dwords, two);
+            return self.s.m.select(c, in_heap, offset, shift);
+        }
+        // (The held slot, where it is that: the table's own hold falls away. Its word is not looked at
+        // where the flag is set.)
+        let shift = self.shift_at(if super::shader::heap_view_last().is_some() { slot } else { index });
         self.s.m.select(self.cur, in_heap, offset, shift)
     }
 
@@ -10718,9 +10741,20 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         // Inside the table whatever the index: a root view has no bounds of
         // its own (the heap's slots all lie below its end).
-        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        let table = super::shader::SLOT_STRIDES_COUNT - 1;
+        // (Held as the view's handle holds it, where that is inside the table: one step for both.)
+        let last = match super::shader::view_heap_limit() {
+            0 => table,
+            heap if super::shader::short_indexes() => heap.min(table),
+            _ => table,
+        };
         let i32t = self.s.t.i32;
-        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        let slot = if super::shader::short_indexes() && self.s.m.held_to(index, last) {
+            index
+        } else {
+            let last = self.s.m.i32(last);
+            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last])
+        };
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
         let h = self.s.root_srv_handle(super::shader::SLOT_SHIFTS);
@@ -10757,6 +10791,20 @@ impl<'a> Lower<'a> {
     fn shifted(&mut self, off: V, shift: V) -> V {
         let c = self.cur;
         let i32t = self.s.t.i32;
+        if super::card_fract() && super::shader::short_indexes() {
+            // Only views of the heap here, which show less than 2^31 - 64 bytes and whose `shift` is below
+            // 2^31: an offset past `most` reads past the view's end held or not, and with it neither the
+            // sum nor a dword behind it wraps. A constant offset below it needs no holding at all.
+            let most = 0x7FFF_FFC0;
+            let kept = match self.s.m.int_value(off) {
+                Some(k) if (0..=i64::from(most)).contains(&i64::from(k)) => off,
+                _ => {
+                    let most = self.s.m.i32(most);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[off, most])
+                }
+            };
+            return self.s.m.bin(c, Bin::Add, kept, shift);
+        }
         let last = self.s.m.i32(SHIFTED_LAST);
         // (On an AMD host only views of the heap are read so, whose shift is some bytes or an offset
         // below 2^31: `shader.rs` `CONSTANTS_REACH`.)

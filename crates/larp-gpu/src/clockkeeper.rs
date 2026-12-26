@@ -55,8 +55,40 @@ fn late(us: u32, cap: Duration) -> bool {
     u128::from(us) > cap.as_micros() + 1_500
 }
 
+/// What a frame of the world usually takes of late, in microseconds: a running mean over some
+/// thirty; and the frames in a row that took no more than that and a quarter, up to [`IN_TIME`].
+static USUAL_US: AtomicU64 = AtomicU64::new(0);
+static EVEN: AtomicU64 = AtomicU64::new(0);
+
+/// The mean after a frame of `us`. (A stop of a second, a load or a menu, moves it as a frame twice as
+/// long as usual would.)
+fn usual_after(usual: u64, us: u64) -> u64 {
+    if usual == 0 { us } else { (usual * 31 + us.min(usual * 2)) / 32 }
+}
+
+/// Whether a frame of `us` took longer than is `usual`, and than the `cap` asks for.
+fn slower(us: u32, usual: u64, cap: Duration) -> bool {
+    late(us, cap.max(Duration::from_micros(usual + usual / 4)))
+}
+
+/// Whether one of the world's last frames took longer than they do now. For work that can wait for a
+/// better moment, but must have one: with the world's cap at 60 and the card good for 35 every frame
+/// is late ([`frames_late`]), and what waited for one in time was never done.
+pub(crate) fn frames_slow() -> bool {
+    EVEN.load(Relaxed) < IN_TIME && crate::frame::world_interval().is_some() && crate::frame::in_world()
+}
+
 /// A frame was presented `us` microseconds after the one before.
 pub(crate) fn presented(us: u32) {
+    if let Some(cap) = crate::frame::world_interval() {
+        let usual = USUAL_US.load(Relaxed);
+        if slower(us, usual, cap) {
+            EVEN.store(0, Relaxed);
+        } else if EVEN.load(Relaxed) < IN_TIME {
+            EVEN.fetch_add(1, Relaxed);
+        }
+        USUAL_US.store(usual_after(usual, u64::from(us)), Relaxed);
+    }
     if crate::frame::world_interval().is_some_and(|cap| late(us, cap)) {
         ON_TIME.store(0, Relaxed);
     } else if ON_TIME.load(Relaxed) < IN_TIME {
@@ -69,15 +101,33 @@ pub(crate) fn frames_late() -> bool {
     ON_TIME.load(Relaxed) < IN_TIME && crate::frame::world_interval().is_some() && crate::frame::in_world()
 }
 
-/// The highest clock read, in MHz, and until when (us) the keeper works whatever the frames do.
+/// The highest clock read in the world, in MHz (see [`top_after`]), and until when (us) the keeper works whatever the frames do.
 static TOP_MHZ: AtomicU64 = AtomicU64::new(0);
 static NEEDED_UNTIL: AtomicU64 = AtomicU64::new(0);
-/// How long the keeper stays at work after it saw the clock sink with itself aside.
-const NEEDED_US: u64 = 10_000_000;
+/// How long the keeper stays at work after it saw the clock sink with itself aside. (Ten seconds until
+/// 2026-12-26: a dip every quarter of a minute had it at work for half a drive, at some 0.7 ms a frame.)
+const NEEDED_US: u64 = 3_000_000;
 
 /// Whether `mhz` is a clock that sank from `top`.
 fn sinking(mhz: u64, top: u64) -> bool {
     mhz * 100 < top * 96
+}
+
+/// Low readings in a row, a tenth of a second apart, that bring the keeper back. One alone is a load
+/// or a long frame, with the card at rest for a moment: it had the keeper at work for ten seconds, on
+/// a card with no time left, in a third of a drive (2026-12-25).
+const SUNK_FOR: u64 = 3;
+
+/// The highest clock after a reading. Only the world's count: a menu leaves the card so little to do that
+/// it clocks higher than the world ever lets it, and every clock of the world was "sunk" against that
+/// (2,754 MHz in the menu, 2,600 for a moment in the world, 2026-12-25).
+fn top_after(top: u64, mhz: u64, in_world: bool) -> u64 {
+    if in_world { top.max(mhz) } else { top }
+}
+
+/// The low readings in a row after another one.
+fn sunk_after(before: u64, sinks: bool, in_world: bool) -> u64 {
+    if sinks && in_world { before + 1 } else { 0 }
 }
 
 /// Whether the keeper may step aside for late frames now.
@@ -307,7 +357,14 @@ fn sample(device: &ID3D12Device) {
     }
     c.0 = now;
     if let Some(mhz) = clock_mhz(device) {
-        if sinking(mhz, TOP_MHZ.fetch_max(mhz, Relaxed)) {
+        static SUNK: AtomicU64 = AtomicU64::new(0);
+        let in_world = crate::frame::in_world();
+        // (This thread alone writes it.)
+        let top = top_after(TOP_MHZ.load(Relaxed), mhz, in_world);
+        TOP_MHZ.store(top, Relaxed);
+        let sunk = sunk_after(SUNK.load(Relaxed), sinking(mhz, top), in_world);
+        SUNK.store(sunk, Relaxed);
+        if sunk >= SUNK_FOR {
             NEEDED_UNTIL.store(now + NEEDED_US, Relaxed);
         }
         (c.1, c.2, c.3, c.4) = (c.1.min(mhz), c.2.max(mhz), c.3 + mhz, c.4 + 1);
@@ -333,10 +390,39 @@ pub(crate) fn line() {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_menus_clock_is_no_measure_for_the_worlds() {
+        let top = [(2754, false), (2620, true), (2600, true), (2754, false)].iter().fold(0, |top, &(mhz, world)| super::top_after(top, mhz, world));
+        assert_eq!(top, 2620);
+        assert!(!super::sinking(2600, top) && super::sinking(2600, 2754) && super::sinking(2400, top));
+    }
+
+    #[test]
     fn a_frame_late_by_a_hair_is_in_time() {
         let cap = std::time::Duration::from_micros(33_333);
         assert!(!super::late(33_400, cap) && !super::late(34_800, cap) && !super::late(20_000, cap));
         assert!(super::late(34_900, cap) && super::late(40_000, cap));
+    }
+
+    #[test]
+    fn a_frame_is_slow_against_what_is_usual_not_against_the_cap() {
+        let cap = std::time::Duration::from_micros(16_667);
+        let usual = (0..200).fold(0, |u, _| super::usual_after(u, 29_000));
+        assert!((28_900..=29_000).contains(&usual), "{usual}");
+        // Every frame misses the cap; the usual ones are not slow, a hitch is.
+        assert!(super::late(29_000, cap) && !super::slower(29_000, usual, cap) && !super::slower(35_000, usual, cap));
+        assert!(super::slower(45_000, usual, cap));
+        // Within the cap nothing is slow, however fast the frames were before.
+        assert!(!super::slower(17_000, 9_000, cap));
+        // A stop does not make the next long frames usual.
+        assert!(super::usual_after(usual, 5_000_000) < 30_000);
+    }
+
+    #[test]
+    fn one_low_reading_does_not_bring_the_keeper_back() {
+        let after = |readings: &[(bool, bool)]| readings.iter().fold(0, |n, &(sinks, world)| super::sunk_after(n, sinks, world));
+        assert!(after(&[(true, true), (false, true), (true, true)]) < super::SUNK_FOR);
+        assert!(after(&[(true, false); 20]) < super::SUNK_FOR, "a menu or a load");
+        assert!(after(&[(true, true); 3]) >= super::SUNK_FOR);
     }
 
     #[test]
@@ -483,6 +569,58 @@ mod tests {
                     );
                 });
             }
+        }
+    }
+
+    /// Whether the title's compute queue stands behind the keeper's pieces: a short job of 0.3 ms or so on a
+    /// compute queue of its own, sent every 4 ms, from its submission to its end, with the keeper's 7 ms pieces
+    /// always queued on theirs and without. (The PS5 Pro settings use a compute queue since 2026-12-26.)
+    #[test]
+    #[ignore = "a measurement on the card"]
+    fn whether_the_titles_compute_queue_stands_behind_the_keeper() {
+        use super::*;
+        let host = crate::host::host().expect("a device");
+        for (what, loops) in [("no keeper", 0), ("the keeper as it is", 400_000), ("pieces of 1 ms", GAP_LOOPS)] {
+            // The short job: the keeper's own program, cut to its length.
+            let mut job = Pieces::new(&host.device, 17_000).unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let keeper = (loops > 0).then(|| {
+                let stop = stop.clone();
+                let device = host.device.clone();
+                std::thread::spawn(move || {
+                    let mut pieces = Pieces::new(&device, loops).unwrap();
+                    while !stop.load(Relaxed) {
+                        pieces.one().unwrap();
+                    }
+                    while pieces.done() < pieces.sent {
+                        std::thread::yield_now();
+                    }
+                })
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            let mut took: Vec<f64> = (0..400)
+                .map(|_| {
+                    let began = std::time::Instant::now();
+                    // SAFETY: a closed list of the job's, its queue and fence.
+                    unsafe {
+                        job.queue.ExecuteCommandLists(&job.lists);
+                        job.sent += 1;
+                        job.queue.Signal(&job.fence, job.sent).unwrap();
+                    }
+                    while job.done() < job.sent {
+                        std::hint::spin_loop();
+                    }
+                    let ms = began.elapsed().as_secs_f64() * 1e3;
+                    std::thread::sleep(Duration::from_millis(4));
+                    ms
+                })
+                .collect();
+            stop.store(true, Relaxed);
+            if let Some(k) = keeper {
+                k.join().unwrap();
+            }
+            took.sort_by(f64::total_cmp);
+            println!("{what:<22} a short compute job done after: median {:.2} ms, 95th {:.2}, longest {:.2}", took[200], took[380], took[399]);
         }
     }
 }

@@ -172,6 +172,7 @@ pub fn run(
         if let Some((label, styles, pick)) = chosen {
             if styles.contains(&Style::KeyCaps) && gameinput::mouse::mnk_enabled() {
                 larp_game::prompts::use_bound_keys(gameinput::mouse::bound_keys());
+                larp_game::prompts::use_driving_keys(gameinput::mouse::driving_keys());
             }
             if let Some(b) = build {
                 // SAFETY: the image is mapped and bound, and no title thread runs yet.
@@ -239,6 +240,9 @@ pub fn run(
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     crate::phaseorder::install(&hash, image.base());
+    // The shadow maps made smaller by drawing (LARP_SHADOW_BY_DRAWING), before the title runs.
+    // SAFETY: the mapped title image of this hash; no title thread runs yet.
+    unsafe { crate::shadow_drawing::install(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());

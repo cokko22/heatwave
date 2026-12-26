@@ -752,7 +752,8 @@ impl HostHeap {
                 h.cpu,
                 h.step,
                 dynamic_base + SINGLES,
-                STAGED,
+                // (The last one is the heap view's second place, `Self::heap_view`.)
+                STAGED - 1,
                 shifts,
             );
             #[cfg(feature = "diagnostics")]
@@ -1323,6 +1324,9 @@ impl HostHeap {
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
         self.raw_at(self.dynamic_base, &buffer, 0, len);
+        if let Some(last) = larp_shader::emit::heap_view_last() {
+            self.raw_at(last, &buffer, 0, len);
+        }
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
@@ -1751,8 +1755,8 @@ impl HostHeap {
     }
 
     /// Makes slot `index` (a single slot of a list) from `view`, a null view if the host cannot: the host resource it
-    /// shows, for the list to hold.
-    pub(crate) fn make_held(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
+    /// shows, for the list to hold, and the bytes its raw view begins early by.
+    pub(crate) fn make_held(&self, index: u32, view: &View) -> (Option<ID3D12Resource>, u32) {
         #[cfg(feature = "diagnostics")]
         {
             crate::nullviews::clear();
@@ -1762,7 +1766,8 @@ impl HostHeap {
         if kept.is_none() {
             null_for(view, self.cpu(index));
         }
-        self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+        let shift = kept.as_ref().map_or(0, |k| k.1);
+        self.set_shift(index, shift);
         let kept = kept.map(|k| k.0);
         #[cfg(feature = "diagnostics")]
         self.set_null_why(index, crate::nullviews::last());
@@ -1770,7 +1775,7 @@ impl HostHeap {
         if let Some(Some(resource)) = &kept {
             crate::host::shown_after_let_go(resource, index, "held by a list");
         }
-        kept.flatten()
+        (kept.flatten(), shift)
     }
 
     /// Makes slot `index` (as [`HostHeap::make_held`]) a null view of the
@@ -2006,7 +2011,7 @@ impl HostHeap {
         }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
         #[cfg(not(feature = "diagnostics"))]
-        let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        let _made_guard = crate::slow::locked("another thread at the same view slots", stripe);
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]
@@ -4389,7 +4394,7 @@ impl TextureSide {
                 }
             }
             View::Unordered(resource, ..) => {
-                match crate::resource::host_side(*resource as crate::object::This) {
+                match crate::resource::host_side_with_twin(*resource as crate::object::This) {
                     Some((copy, twin)) => TextureSide {
                         copy: Some(copy),
                         twin,

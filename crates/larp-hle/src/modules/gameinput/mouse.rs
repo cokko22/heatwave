@@ -2479,6 +2479,72 @@ fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     if len > 1.0 { (x / len, y / len) } else { (x, y) }
 }
 
+/// Whether the key X presses Xbox X at the wheel. There Space is the handbrake
+/// (A), so the built-in layout had no key left for X, and "press X" (shaking
+/// off a carjacker) could not be answered. The key's own part, gas, is move
+/// up's there. Not when X is bound to anything else.
+fn x_key_is_x_at_the_wheel(cfg: &Bindings) -> bool {
+    const KEY: u8 = b'X';
+    !(cfg.buttons.iter().any(|&(vk, _)| vk == KEY)
+        || [cfg.handbrake_vk, cfg.move_up, cfg.move_down, cfg.move_left, cfg.move_right, cfg.left_trigger_vk]
+            .contains(&KEY)
+        || [&cfg.horn_vks, &cfg.radio_vks, &cfg.headlights_vks, &cfg.focus_vks]
+            .iter()
+            .any(|vks| vks.contains(&KEY)))
+}
+
+/// The keys that press each control at the wheel with keyboard driving on, first
+/// choice first, for the prompts there: as [`eval_buttons`] and
+/// [`apply_driving_overrides`] read them.
+pub fn driving_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    driving_keys_of(&load_config())
+}
+
+fn driving_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use larp_core::pad::PadControl as C;
+    let special = |vk: u8| {
+        matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3)
+            || vk == cfg.handbrake_vk
+            || cfg.horn_vks.contains(&vk)
+            || cfg.radio_vks.contains(&vk)
+            || cfg.headlights_vks.contains(&vk)
+    };
+    let x_key = x_key_is_x_at_the_wheel(cfg);
+    bound_keys_of(cfg)
+        .into_iter()
+        .map(|(control, on_foot)| {
+            let first: Vec<u8> = match control {
+                C::A => vec![cfg.handbrake_vk],
+                C::X if x_key => vec![b'X'],
+                C::B => cfg.headlights_vks.clone(),
+                C::Left => cfg.radio_vks.clone(),
+                C::LeftStick => cfg.horn_vks.clone(),
+                C::RightShoulder => vec![0x01],
+                // The mouse buttons are not the triggers here.
+                C::LeftTrigger => return (control, vec![cfg.move_down]),
+                C::RightTrigger => return (control, vec![cfg.move_up]),
+                _ => Vec::new(),
+            };
+            let mut keys: Vec<u8> = first.into_iter().filter(|&vk| vk != 0).collect();
+            for vk in on_foot {
+                if !special(vk) && !keys.contains(&vk) {
+                    keys.push(vk);
+                }
+            }
+            (control, keys)
+        })
+        .collect()
+}
+
+/// Has the prompts name the keys of the wheel (`driving`) or those on foot.
+fn show_prompts_for(driving: bool) {
+    use larp_game::prompts::KeyCapLayout;
+    // The other buttons, by their place in the title's list of pad sources:
+    // the D-pad, B, X, LB, RS, View, Menu.
+    const REST: [u8; 10] = [0, 1, 2, 3, 5, 7, 8, 13, 14, 15];
+    if driving { KeyCapLayout::driving_with_literals(Some, &REST) } else { KeyCapLayout::default() }.show();
+}
+
 fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
@@ -2523,6 +2589,9 @@ fn eval_buttons(
     }
     if handbrake_active && bound_vk_held(keys, mb, cfg.handbrake_vk) {
         buttons |= A;
+    }
+    if driving && !cinematic && x_key_is_x_at_the_wheel(cfg) && key_held(keys, b'X') {
+        buttons |= X;
     }
 
     if cfg.focus_vks.iter().copied().any(|vk| bound_vk_held(keys, mb, vk)) {
@@ -2583,7 +2652,8 @@ fn apply_driving_overrides(
         *right_trigger = (*right_trigger).max(on(cfg.move_up));
     } else {
         *left_trigger = on(cfg.left_trigger_vk).max(on(cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on(cfg.move_up));
+        let gas_key = if cfg.right_trigger_vk == b'X' && x_key_is_x_at_the_wheel(cfg) { 0 } else { cfg.right_trigger_vk };
+        *right_trigger = on(gas_key).max(on(cfg.move_up));
         if !radial_wheel_active && (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
@@ -2773,6 +2843,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    show_prompts_for(driving && !cinematic);
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
@@ -3115,6 +3186,33 @@ mod tests {
         assert_eq!(infer_profile(&parse_ini_text(&text)), Profile::Custom);
     }
 
+    /// The launcher's Keybinds page (launcher/keys.tsv) names every binding key once, with the game
+    /// side's older names, and both layouts as they are here.
+    #[test]
+    fn the_launcher_shows_every_binding_as_it_is_here() {
+        let table = include_str!("../../../../../launcher/keys.tsv");
+        let rows: Vec<Vec<&str>> = table.lines().map(|l| l.split('\t').collect()).collect();
+        assert!(rows.iter().all(|r| r.len() == 7));
+        let mut names: Vec<&str> =
+            rows.iter().flat_map(|r| std::iter::once(r[1]).chain(r[2].split(',').filter(|a| !a.is_empty()))).collect();
+        let mut here = binding_key_names();
+        // (Shorter names of the flight keys, which the menu's list does not hold.)
+        names.retain(|n| !(n.starts_with("flight") && !n.contains('_')));
+        here.retain(|n| !(n.starts_with("flight") && !n.contains('_')));
+        names.sort_unstable();
+        here.sort_unstable();
+        assert_eq!(names, here);
+        let layout = |column: usize| -> HashMap<String, String> {
+            rows.iter()
+                // (An unset map key and one bound to M are not the same: M opens the map only when named.)
+                .filter(|r| column == 6 || (r[1] != "map" && r[5] != "none"))
+                .map(|r| (r[1].to_owned(), r[column].to_owned()))
+                .collect()
+        };
+        assert_eq!(build_bindings(&layout(5)), build_bindings(&HashMap::new()));
+        assert_eq!(infer_profile(&layout(6)), Profile::Classic);
+    }
+
     #[test]
     fn classic_preset_only_uses_known_binding_keys_and_valid_keys() {
         let names = binding_key_names();
@@ -3455,6 +3553,54 @@ mod tests {
         let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, true, false, false);
         assert_ne!(buttons & A, 0, "Space should press A handbrake while driving");
         assert_eq!(buttons & X, 0, "Space must not also trigger on-foot X binding");
+    }
+
+    #[test]
+    fn at_the_wheel_the_x_key_presses_x_and_is_not_the_gas() {
+        for cfg in [default_bindings(), build_bindings(&HashMap::new()), build_bindings(&preset_map(Profile::Classic))] {
+            let x = [ks(b'X')];
+            assert_eq!(eval_buttons(&cfg, &x, 0, false, false, false), 0, "on foot it stays the trigger");
+            let mut buttons = eval_buttons(&cfg, &x, 0, true, false, false);
+            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
+            apply_driving_overrides(&cfg, &x, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!((buttons, lt, rt), (X, 0.0, 0.0));
+        }
+        // Bound to something else, it does that.
+        let mut horn = default_bindings();
+        horn.horn_vks = vec![b'X'];
+        assert_eq!(eval_buttons(&horn, &[ks(b'X')], 0, true, false, false), LEFT_STICK);
+    }
+
+    #[test]
+    fn every_key_the_prompts_name_at_the_wheel_presses_that_control() {
+        use larp_core::pad::PadControl as C;
+        for cfg in [build_bindings(&HashMap::new()), build_bindings(&preset_map(Profile::Classic))] {
+            for (control, named) in driving_keys_of(&cfg) {
+                let bit = match control {
+                    C::Menu => MENU, C::View => VIEW, C::A => A, C::B => B, C::X => X, C::Y => Y,
+                    C::Up => UP, C::Down => DOWN, C::Left => LEFT, C::Right => RIGHT,
+                    C::LeftShoulder => LEFT_SHOULDER, C::RightShoulder => RIGHT_SHOULDER,
+                    C::LeftStick => LEFT_STICK, C::RightStick => RIGHT_STICK,
+                    _ => 0,
+                };
+                for vk in named {
+                    let (mb, keys) = match vk {
+                        0x01 => (MB_LEFT, vec![]), 0x02 => (MB_RIGHT, vec![]), 0x04 => (MB_MIDDLE, vec![]),
+                        0x05 => (MB_X1, vec![]), 0x06 => (MB_X2, vec![]),
+                        _ => (0, vec![ks(vk)]),
+                    };
+                    let mut buttons = eval_buttons(&cfg, &keys, mb, true, false, false);
+                    let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
+                    apply_driving_overrides(&cfg, &keys, mb, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+                    match control {
+                        C::LeftTrigger => assert_eq!(lt, 1.0),
+                        C::RightTrigger => assert_eq!(rt, 1.0),
+                        _ if bit != 0 => assert_ne!(buttons & bit, 0, "{control:?} by {vk:#x}"),
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@
 //! of them either. The title writes no byte a list in flight reads, as on the console it could not.
 //!
 //! **Two threads that state the same bytes** (two write-backs that share a cache line) had their order
-//! from the queue. Here each looks again once its bytes are on the card ([`put`]): if title memory has
+//! from the queue. Here each looked again once its bytes were on the card ([`put_looking`]): if title memory has
 //! changed since they were read, they are written again. Whoever changes a byte states it behind the
 //! change, so either the look sees the change, or the change came after the bytes were on the card and
 //! its own statement's come after them. The last bytes on the card are the title's last.
@@ -22,9 +22,17 @@
 //! core while driving (2026-12-25). Where one call of the title's makes several small statements that nothing
 //! uses before it returns, they are held ([`hold`]) and put together behind it, with one wait and one look.
 //!
-//! `LARP_HEAP_DIRECT=0`: fed by copies. `LARP_HELD_STATEMENTS=0`: each statement put at once.
+//! **No look, and no standing still for it**, since 2026-12-26 ([`Regions`]): that wait was 92 of 100 of a
+//! statement's time, 9,500 times a frame. Now a statement holds the lock of the part of the heap its bytes lie
+//! in while it reads title memory and writes the card. Statements of the same byte then come one behind the
+//! other: the later one reads title memory behind the earlier one, which was made behind its change, so the
+//! last to write has the title's last bytes. The bytes leave the core before the lock is let go ([`sent`]): that
+//! orders the two stores and lets the thread go on. Every way to the card takes these locks: one that did not
+//! could put old bytes behind them.
+//!
+//! `LARP_HEAP_LOCKS=0`: the look, as before. `LARP_HEAP_DIRECT=0`: fed by copies. `LARP_HELD_STATEMENTS=0`: each statement put at once.
 
-use std::sync::atomic::{AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::cell::{Cell, RefCell};
 use std::sync::{OnceLock, RwLock};
 
@@ -79,6 +87,8 @@ pub(crate) struct Direct {
     end: usize,
     card: *mut u8,
     own: Own,
+    /// None: each statement looks again ([`Direct::put_looking`]).
+    regions: Option<Regions>,
 }
 // SAFETY: the mapping stands for the run and is only written, any thread at any place of it.
 unsafe impl Send for Direct {}
@@ -95,15 +105,44 @@ pub(crate) fn heap() -> Option<&'static Direct> {
 /// ([`Direct::fill`]): what is stated meanwhile and what the fill takes of the same bytes end as the
 /// title's last, as two statements' do.
 pub(crate) fn begin(start: usize, end: usize, card: *mut u8, own: &[(usize, usize)]) -> &'static Direct {
-    let direct = DIRECT.get_or_init(|| Direct { start, end, card, own: Own::new() });
+    let direct = DIRECT.get_or_init(|| {
+        let locks = std::env::var("LARP_HEAP_LOCKS").as_deref().map(str::trim) != Ok("0");
+        tracing::info!(on = locks, "the title's heap on the card: statements one behind the other by region, none looks again (LARP_HEAP_LOCKS=0: each looks)");
+        Direct { start, end, card, own: Own::new(), regions: locks.then(|| Regions::of(end - start)) }
+    });
     direct.own.set(own);
     direct
 }
 
 impl Direct {
     pub(crate) fn fill(&self) {
-        // SAFETY: the heap's own range and its buffer's mapping.
-        unsafe { put(self.start, self.card, self.end - self.start) };
+        self.put(self.start, self.end);
+    }
+
+    /// Title memory `[from, to)`, inside the heap, on the card as it is behind the call at the earliest.
+    fn put(&self, from: usize, to: usize) {
+        debug_assert!(self.start <= from && from <= to && to <= self.end);
+        let Some(regions) = &self.regions else {
+            // SAFETY: inside the heap's range and the mapping of its buffer.
+            return unsafe { put_looking(from, self.card.add(from - self.start), to - from) };
+        };
+        PIECES.with_borrow_mut(|pieces| {
+            let bytes = &mut pieces[0].0;
+            let mut at = from;
+            while at < to {
+                // (No piece lies in two regions: one lock each.)
+                let region = (at - self.start) / REGION;
+                let end = to.min(at + PIECE).min(self.start + (region + 1) * REGION);
+                let bytes = &mut bytes[..end - at];
+                let held = regions.hold(region);
+                read(at, bytes);
+                // SAFETY: as above.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.card.add(at - self.start), bytes.len()) };
+                sent();
+                drop(held);
+                at = end;
+            }
+        });
     }
 
     /// The ranges the card alone writes are `ranges`, sorted and apart.
@@ -131,16 +170,14 @@ impl Direct {
             // (Statements inside one range of the card's, or in none, are nearly all.)
             for &(a, b) in own.iter().filter(|&&(a, b)| a < to && b > from) {
                 if a > at {
-                    // SAFETY: inside the heap's range and the mapping of its buffer.
-                    unsafe { put(at, self.card.add(at - self.start), a - at) };
+                    self.put(at, a);
                     put_there += a - at;
                 }
                 at = at.max(b);
             }
         });
         if at < to {
-            // SAFETY: as above.
-            unsafe { put(at, self.card.add(at - self.start), to - at) };
+            self.put(at, to);
             put_there += to - at;
         }
         Some((put_there, to - from - put_there))
@@ -149,6 +186,9 @@ impl Direct {
     /// Puts `ranges` with one wait and one look for all: at most [`HELD`] of them, inside the heap,
     /// [`PIECE`] bytes together.
     fn put_held(&self, ranges: &[(usize, usize)]) {
+        if let Some(regions) = &self.regions {
+            return self.put_held_by_region(regions, ranges);
+        }
         // Which of them touch the card's own bytes: put one by one.
         let mut alone = [false; HELD];
         self.own.with(|own| {
@@ -182,6 +222,103 @@ impl Direct {
             self.put_outside_own(from, to);
         }
     }
+}
+
+impl Direct {
+    /// [`Direct::put_held`] with the locks of all the regions the ranges lie in: one leave for the card.
+    fn put_held_by_region(&self, regions: &Regions, ranges: &[(usize, usize)]) {
+        let mut alone = [false; HELD];
+        self.own.with(|own| {
+            for (alone, &(from, to)) in alone.iter_mut().zip(ranges) {
+                *alone = own.iter().any(|&(a, b)| a < to && b > from);
+            }
+        });
+        // Their regions, each once and in order: two threads that want the same ones never wait for each other.
+        const { assert!(HELD_BYTES <= REGION) };
+        let (mut wanted, mut n) = ([0; 2 * HELD], 0);
+        for (&(from, to), _) in ranges.iter().zip(alone).filter(|r| !r.1) {
+            for at in [from, to - 1] {
+                wanted[n] = (at - self.start) / REGION;
+                n += 1;
+            }
+        }
+        wanted[..n].sort_unstable();
+        let mut held: [Option<Hold<'_>>; 2 * HELD] = [const { None }; 2 * HELD];
+        for i in 0..n {
+            if i == 0 || wanted[i] != wanted[i - 1] {
+                held[i] = Some(regions.hold(wanted[i]));
+            }
+        }
+        PIECES.with_borrow_mut(|pieces| {
+            for (&(from, to), _) in ranges.iter().zip(alone).filter(|r| !r.1) {
+                let bytes = &mut pieces[0].0[..to - from];
+                read(from, bytes);
+                // SAFETY: inside the heap's range and the mapping of its buffer.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.card.add(from - self.start), bytes.len()) };
+            }
+        });
+        sent();
+        drop(held);
+        for (&(from, to), _) in ranges.iter().zip(alone).filter(|r| r.1) {
+            self.put_outside_own(from, to);
+        }
+    }
+}
+
+/// The bytes one lock of [`Regions`] stands for.
+const REGION: usize = 16 << 10;
+
+/// A lock for each part of the heap, held by the statement that brings bytes of it to the card.
+struct Regions(Box<[AtomicBool]>);
+
+struct Hold<'a>(&'a AtomicBool);
+
+impl Regions {
+    fn of(bytes: usize) -> Regions {
+        Regions((0..bytes.div_ceil(REGION)).map(|_| AtomicBool::new(false)).collect())
+    }
+
+    #[inline]
+    fn hold(&self, region: usize) -> Hold<'_> {
+        let lock = &self.0[region];
+        if lock.swap(true, Ordering::Acquire) {
+            Self::wait(lock);
+        }
+        Hold(lock)
+    }
+
+    /// Held for some hundred nanoseconds; longer only where its holder lost its processor, which then gets
+    /// this thread's, whatever their priorities.
+    #[cold]
+    fn wait(lock: &AtomicBool) {
+        let mut tries = 0u32;
+        while lock.load(Ordering::Relaxed) || lock.swap(true, Ordering::Acquire) {
+            tries += 1;
+            match tries {
+                0..200 => std::hint::spin_loop(),
+                200..232 => std::thread::yield_now(),
+                _ => std::thread::sleep(std::time::Duration::from_micros(100)),
+            }
+        }
+    }
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Every store before this, write-combined ones too, is seen by others before any store after it is.
+#[inline]
+pub(crate) fn sent() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE, in every x86-64.
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    fence(Ordering::SeqCst);
 }
 
 /// The statements one call holds at most, and the bytes of the longest it does.
@@ -336,12 +473,12 @@ thread_local! {
         std::cell::RefCell::new(Box::new([const { Bytes([0; PIECE]) }; 2]));
 }
 
-/// Title memory `[from, from + len)` at `to` on the card, as it is behind the call at the earliest (the
-/// module's words on two threads).
+/// Title memory `[from, from + len)` at `to` on the card, as it is behind the call at the earliest, by looking
+/// again (the module's words on two threads).
 ///
 /// # Safety
 /// `to` is writable for `len` bytes, mapped card memory that no one reads through the mapping.
-unsafe fn put(from: usize, to: *mut u8, len: usize) {
+unsafe fn put_looking(from: usize, to: *mut u8, len: usize) {
     PIECES.with_borrow_mut(|pieces| {
         let [now, look] = &mut **pieces;
         let (mut now, mut look) = (&mut now.0, &mut look.0);
@@ -366,7 +503,7 @@ unsafe fn put(from: usize, to: *mut u8, len: usize) {
 }
 
 /// Every store before this, write-combined ones too, is made before any load after it.
-pub(crate) fn written_through() {
+fn written_through() {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: SSE2, in every x86-64.
     unsafe {
@@ -385,9 +522,9 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
 
-    fn direct(title: &[AtomicU64], card: &mut [u8]) -> Direct {
+    fn direct(title: &[AtomicU64], card: &mut [u8], locks: bool) -> Direct {
         let start = title.as_ptr() as usize;
-        Direct { start, end: start + card.len(), card: card.as_mut_ptr(), own: Own::new() }
+        Direct { start, end: start + card.len(), card: card.as_mut_ptr(), own: Own::new(), regions: locks.then(|| Regions::of(card.len())) }
     }
 
     fn holds(title: &[AtomicU64], card: &[u8], skip: std::ops::Range<usize>) {
@@ -399,11 +536,15 @@ mod tests {
     /// the card's own bytes and over each other.
     #[test]
     fn statements_put_together_leave_the_card_with_the_titles_bytes() {
+        [true, false].into_iter().for_each(statements_put_together_leave_the_by);
+    }
+
+    fn statements_put_together_leave_the_by(locks: bool) {
         const WORDS: usize = 1 << 10;
         let title: Vec<AtomicU64> = (0..WORDS).map(|_| AtomicU64::new(0)).collect();
         let mut card = vec![0u8; 8 * WORDS];
         let start = title.as_ptr() as usize;
-        let d = direct(&title, &mut card);
+        let d = direct(&title, &mut card, locks);
         let own = 8 * WORDS - 512..8 * WORDS - 256;
         d.cards_own(&[(start + own.start, start + own.end)]);
         std::thread::scope(|scope| {
@@ -448,27 +589,169 @@ mod tests {
         let card = mapped(&buffer).expect("its mapping");
         let title: Vec<AtomicU64> = (0..HEAP / 8).map(|n| AtomicU64::new(n as u64)).collect();
         let start = title.as_ptr() as usize;
-        let d = Direct { start, end: start + HEAP, card, own: Own::new() };
-        d.cards_own(&[(start + HEAP - 4096, start + HEAP)]);
-        for (few, bytes) in [(2, 92), (4, 92), (4, 256), (8, 92)] {
-            let mut took = [Vec::new(), Vec::new()];
-            for round in 0..40 {
-                let began = std::time::Instant::now();
-                for n in 0..2_000usize {
-                    let ranges: [(usize, usize); HELD] = std::array::from_fn(|k| {
-                        let at = start + ((n * HELD + k) * 7919 * 64) % (HEAP - 8192);
-                        (at, at + bytes)
-                    });
-                    if round % 2 == 0 {
-                        ranges[..few].iter().for_each(|&(a, b)| drop(d.written(a, b)));
-                    } else {
-                        d.put_held(&ranges[..few]);
+        // (The title's own work between two of its calls, some 500 ns of it, is taken off again.)
+        let work = |rounds: usize| (0..rounds).fold(1.0f64, |x, _| std::hint::black_box(x * 1.000_001 + 0.1));
+        let median = |mut t: Vec<f64>| { t.sort_by(f64::total_cmp); t[t.len() / 2] };
+        for rounds in [0usize, 500] {
+            for (few, bytes) in [(1, 92), (1, 320), (1, 2048), (4, 92), (8, 92)] {
+                let mut line = format!("{} work between, {few} of {bytes} bytes:", if rounds == 0 { "no" } else { "with" });
+                for (name, locks) in [("look", false), ("locks", true)] {
+                    let d = Direct { start, end: start + HEAP, card, own: Own::new(), regions: locks.then(|| Regions::of(HEAP)) };
+                    d.cards_own(&[(start + HEAP - 4096, start + HEAP)]);
+                    for together in [false, true] {
+                        let took = |put: bool| {
+                            median((0..30).map(|_| {
+                                let began = std::time::Instant::now();
+                                for n in 0..2_000usize {
+                                    let ranges: [(usize, usize); HELD] = std::array::from_fn(|k| {
+                                        let at = start + ((n * HELD + k) * 7919 * 64) % (HEAP - 8192);
+                                        (at, at + bytes)
+                                    });
+                                    std::hint::black_box(&ranges);
+                                    if put && together {
+                                        d.put_held(&ranges[..few]);
+                                    } else if put {
+                                        ranges[..few].iter().for_each(|&(a, b)| drop(d.written(a, b)));
+                                    }
+                                    std::hint::black_box(work(rounds));
+                                }
+                                began.elapsed().as_nanos() as f64 / 2_000.0
+                            }).collect())
+                        };
+                        if few > 1 || !together {
+                            line += &format!("  {name}{} {:.0} ns", if together { " together" } else { "" }, took(true) - took(false));
+                        }
                     }
                 }
-                took[round % 2].push(began.elapsed().as_nanos() as f64 / 2_000.0);
+                println!("{line}");
             }
-            let [single, together] = took.map(|mut t| { t.sort_by(f64::total_cmp); t[t.len() / 2] });
-            println!("{few} statements of {bytes} bytes: one by one {single:.0} ns, together {together:.0} ns");
+        }
+    }
+
+    /// Rounds of six threads that each change the same few lines once and state them, then stand still: how
+    /// often the card did not have the title's bytes then. (Going on writing, as the tests above do, a stale
+    /// line is soon written over: they pass with no lock at all.) `apart`: each thread has locks of its own,
+    /// which is as good as none.
+    fn stale_after_rounds(card: *mut u8, bytes: usize, rounds: usize, locks: bool, apart: bool) -> usize {
+        const THREADS: usize = 6;
+        let title: Vec<AtomicU64> = (0..bytes / 8).map(|_| AtomicU64::new(0)).collect();
+        let start = title.as_ptr() as usize;
+        let of = || Direct { start, end: start + bytes, card, own: Own::new(), regions: locks.then(|| Regions::of(bytes)) };
+        let all: Vec<Direct> = (0..if apart { THREADS } else { 1 }).map(|_| of()).collect();
+        all[0].fill();
+        // (Spun at, not slept at: they are to meet within nanoseconds.)
+        let (turn, there, shown) = (AtomicUsize::new(0), AtomicUsize::new(0), card as usize);
+        let stale = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (title, d, turn, there, stale) = (&title, &all[thread % all.len()], &turn, &there, &stale);
+                scope.spawn(move || {
+                    let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ (thread as u64 + 1);
+                    let meet = |round: usize, last: &dyn Fn()| {
+                        if there.fetch_add(1, Ordering::AcqRel) + 1 == THREADS {
+                            last();
+                            there.store(0, Ordering::Relaxed);
+                            turn.store(round, Ordering::Release);
+                        } else {
+                            while turn.load(Ordering::Acquire) != round {
+                                std::hint::spin_loop();
+                            }
+                        }
+                    };
+                    for round in 0..rounds {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        // The round's lines, the same for all: over a region's end, now and then.
+                        let first = if round % 4 == 0 { REGION / 8 - 12 } else { round * 53 % (bytes / 8 - 32) };
+                        let words = 8 + round % 17;
+                        meet(2 * round + 1, &|| ());
+                        (0..seed % 40).for_each(|_| std::hint::spin_loop());
+                        title[first..first + words].iter().for_each(|w| w.store(seed, Ordering::Relaxed));
+                        let (a, b) = (start + 8 * first, start + 8 * (first + words));
+                        if (round + thread) % 3 == 0 { d.put_held(&[(a, a + 64), (a + 64, b.max(a + 72))]) } else { drop(d.written(a, b)) }
+                        meet(2 * round + 2, &|| {
+                            // SAFETY: the mapping's own bytes, which no one writes now.
+                            let differs = (first..first + words).any(|i| unsafe { (shown as *const u64).add(i).read_volatile() } != title[i].load(Ordering::Relaxed));
+                            stale.fetch_add(usize::from(differs), Ordering::Relaxed);
+                        });
+                    }
+                });
+            }
+        });
+        stale.into_inner()
+    }
+
+    #[test]
+    fn statements_of_the_same_bytes_end_as_the_title_does() {
+        let mut memory = vec![0u64; (64 << 10) / 8];
+        for locks in [true, false] {
+            assert_eq!(stale_after_rounds(memory.as_mut_ptr().cast(), 64 << 10, 30_000, locks, false), 0, "locks {locks}");
+        }
+    }
+
+    /// The same in the card's own memory; and that these rounds would tell: with locks that are not shared
+    /// some lines do end stale.
+    #[test]
+    #[ignore = "the card (LARP_REBAR=1)"]
+    fn statements_of_the_same_bytes_end_as_the_title_does_on_the_card() {
+        const HEAP: usize = 64 << 10;
+        let host = crate::host::host().expect("a device");
+        let (_buffer, _heap, card) = host.mapped_uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, HEAP as u64, 0).expect("LARP_REBAR=1");
+        let without = stale_after_rounds(card, HEAP, 200_000, true, true);
+        println!("locks not shared: {without} of 200,000 rounds end stale");
+        assert!(without > 0, "the rounds find nothing: they prove nothing either");
+        for locks in [true, false] {
+            assert_eq!(stale_after_rounds(card, HEAP, 600_000, locks, false), 0, "locks {locks}");
+        }
+    }
+
+    /// Threads that write and state over each other's bytes, in the card's own memory, whose stores leave each
+    /// core on their own: the card ends with the title's bytes.
+    #[test]
+    #[ignore = "the card (LARP_REBAR=1)"]
+    fn many_threads_leave_real_card_memory_with_the_titles_bytes() {
+        const HEAP: usize = 256 << 10;
+        let host = crate::host::host().expect("a device");
+        let (_buffer, _heap, card) = host.mapped_uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, HEAP as u64, 0).expect("LARP_REBAR=1");
+        for locks in [true, false] {
+            for round in 0..60u64 {
+                let title: Vec<AtomicU64> = (0..HEAP / 8).map(|_| AtomicU64::new(0)).collect();
+                let start = title.as_ptr() as usize;
+                let d = Direct { start, end: start + HEAP, card, own: Own::new(), regions: locks.then(|| Regions::of(HEAP)) };
+                d.fill();
+                std::thread::scope(|scope| {
+                    for thread in 0..6u64 {
+                        let (title, d) = (&title, &d);
+                        scope.spawn(move || {
+                            let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ (thread + 1 + round * 8);
+                            for n in 0..6_000u64 {
+                                seed ^= seed << 13;
+                                seed ^= seed >> 7;
+                                seed ^= seed << 17;
+                                // (Most on the same few lines on both sides of a region's end, some long ones.)
+                                let long = n % 512 == 0;
+                                let words = 1 + (seed >> 8) as usize % if long { 5_000 } else { 24 };
+                                let first = if long { (seed >> 32) as usize % (HEAP / 8 - words) } else { REGION / 8 - 40 + (seed >> 32) as usize % 64 };
+                                let range = |first: usize, words: usize| {
+                                    title[first..first + words].iter().for_each(|w| w.store(seed ^ n, Ordering::Relaxed));
+                                    (start + 8 * first, start + 8 * (first + words))
+                                };
+                                if thread % 2 == 0 && !long {
+                                    d.put_held(&[range(first, words), range(first + REGION / 8, words), range(first + 8, words)]);
+                                } else {
+                                    let (a, b) = range(first, words);
+                                    d.written(a, b);
+                                }
+                            }
+                        });
+                    }
+                });
+                written_through();
+                // SAFETY: the mapping's own bytes, which no one writes now.
+                let differs = (0..HEAP / 8).filter(|&i| unsafe { card.cast::<u64>().add(i).read_volatile() } != title[i].load(Ordering::Relaxed)).count();
+                assert_eq!(differs, 0, "round {round}, locks {locks}");
+            }
         }
     }
 
@@ -496,12 +779,16 @@ mod tests {
     /// the title's bytes, and the card's own are never touched, while those move too.
     #[test]
     fn many_threads_leave_the_card_with_the_titles_bytes() {
+        [true, false].into_iter().for_each(many_threads_leave_the_card_with_t_by);
+    }
+
+    fn many_threads_leave_the_card_with_t_by(locks: bool) {
         const HEAP: usize = 64 << 10;
         for (words_most, places) in [(6, 64), (3_000, HEAP / 8)] {
             let title: Vec<AtomicU64> = (0..HEAP / 8).map(|_| AtomicU64::new(0)).collect();
             let mut card = vec![0u8; HEAP];
             let start = title.as_ptr() as usize;
-            let d = direct(&title, &mut card);
+            let d = direct(&title, &mut card, locks);
             // The last 4 KiB are the card's own.
             let own = [(start + HEAP - 4096, start + HEAP)];
             d.cards_own(&own);
@@ -539,12 +826,16 @@ mod tests {
     /// What is passed over is what the card owns, however many ranges there are.
     #[test]
     fn the_cards_own_ranges_are_passed_over() {
+        [true, false].into_iter().for_each(the_cards_own_ranges_are_passed_ov_by);
+    }
+
+    fn the_cards_own_ranges_are_passed_ov_by(locks: bool) {
         const HEAP: usize = 64 << 10;
         for ranges in [0usize, 1, 5, Own::FEW, Own::FEW + 1, 60] {
             let title: Vec<AtomicU64> = (0..HEAP / 8).map(|i| AtomicU64::new(0x0101_0101_0101_0101 * (1 + i as u64 % 200))).collect();
             let mut card = vec![0u8; HEAP];
             let start = title.as_ptr() as usize;
-            let d = direct(&title, &mut card);
+            let d = direct(&title, &mut card, locks);
             let own: Vec<_> = (0..ranges).map(|i| (start + i * 1000 + 100, start + i * 1000 + 100 + 7 * i + 1)).collect();
             d.cards_own(&own);
             let passed: usize = own.iter().map(|(a, b)| b - a).sum();
@@ -581,7 +872,7 @@ mod tests {
         let on = OnCard { buffer, _heap, data };
         let title: Vec<AtomicU64> = (0..HEAP / 8).map(|_| AtomicU64::new(0)).collect();
         let start = title.as_ptr() as usize;
-        let d = Direct { start, end: start + HEAP, card: on.data, own: Own::new() };
+        let d = Direct { start, end: start + HEAP, card: on.data, own: Own::new(), regions: Some(Regions::of(HEAP)) };
         d.fill();
         // SAFETY: plain D3D12 calls on objects of the test's, waited for before they go.
         unsafe {
@@ -647,6 +938,52 @@ mod tests {
         }
     }
 
+    /// Bytes to the card with a wait and a look after every so many: what waiting less often is worth, and what
+    /// the bus itself takes (no look at all).
+    #[test]
+    #[ignore = "a measurement (LARP_REBAR=1)"]
+    fn what_the_wait_after_each_piece_costs() {
+        const HEAP: usize = 32 << 20;
+        let host = crate::host::host().expect("a device");
+        let (_buffer, _heap, card) = host.mapped_uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, HEAP as u64, 0).expect("LARP_REBAR=1");
+        let title = vec![7u8; HEAP];
+        for (what, len, times) in [("1.6 MB", 1_600_000usize, 12usize), ("130 KB", 130_000, 150), ("8 KB", 8_192, 2_000), ("320 bytes", 320, 20_000)] {
+            let mut line = format!("{what}:");
+            for piece in [8usize << 10, 32 << 10, 128 << 10, 0] {
+                let size = if piece == 0 { len } else { piece.min(len) };
+                let (mut now, mut look) = (vec![0u8; size], vec![0u8; size]);
+                let mut took: Vec<f64> = (0..25)
+                    .map(|round| {
+                        let at = std::time::Instant::now();
+                        for n in 0..times {
+                            let from = ((n * 7919 + round) * 4096) % (HEAP - len);
+                            let mut done = 0;
+                            while done < len {
+                                let n = (len - done).min(size);
+                                // SAFETY: inside both.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(title.as_ptr().add(from + done), now.as_mut_ptr(), n);
+                                    std::ptr::copy_nonoverlapping(now.as_ptr(), card.add(from + done), n);
+                                    if piece != 0 {
+                                        written_through();
+                                        std::ptr::copy_nonoverlapping(title.as_ptr().add(from + done), look.as_mut_ptr(), n);
+                                        assert!(now[..n] == look[..n]);
+                                    }
+                                }
+                                done += n;
+                            }
+                        }
+                        written_through();
+                        at.elapsed().as_secs_f64() * 1e6 / times as f64
+                    })
+                    .collect();
+                took.sort_by(f64::total_cmp);
+                line += &format!("  {} {:.2} us ({:.1} GB/s)", if piece == 0 { "no look".into() } else { format!("{} KB", piece >> 10) }, took[12], len as f64 / took[12] / 1e3);
+            }
+            println!("{line}");
+        }
+    }
+
     /// A frame's statements as the title makes them (10 of 1.6 MB, 90 of 130 KB, 3,900 of a line or
     /// two), by five threads: into the card's memory, and into the feed with its gathering.
     #[test]
@@ -657,7 +994,8 @@ mod tests {
         let (_buffer, _heap, data) = host.mapped_uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, HEAP as u64, 0).expect("LARP_REBAR=1");
         let title = vec![1u8; HEAP];
         let start = title.as_ptr() as usize;
-        let d = Direct { start, end: start + HEAP, card: data, own: Own::new() };
+        let of = |locks: bool| Direct { start, end: start + HEAP, card: data, own: Own::new(), regions: locks.then(|| Regions::of(HEAP)) };
+        let (d, looking) = (of(true), of(false));
         d.fill();
         let mut all: Vec<(usize, usize)> = Vec::new();
         all.extend((0..10).map(|i| (i * (3 << 20), 1_600_000)));
@@ -693,6 +1031,8 @@ mod tests {
         };
         let (threads, _) = run(&|from, len| drop(d.written(from, from + len)), &mut || {});
         println!("into the card's memory: {threads:.2} ms over the title's threads, nothing after");
+        let (threads, _) = run(&|from, len| drop(looking.written(from, from + len)), &mut || {});
+        println!("the same, each looking again: {threads:.2} ms");
         crate::heapfeed::bench_statements(start, &run);
     }
 }

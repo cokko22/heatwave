@@ -39,6 +39,7 @@ static class Program
 
     // --home <folder>: the package, when it is not where this program lies.
     // --picture <file.png> [--tab <name>]: the window as a picture, never shown (to look at a change).
+    // --profile <0|1|2> with it: that profile picked first, as by its card.
     [STAThread]
     static int Main(string[] args)
     {
@@ -51,6 +52,7 @@ static class Program
             if (!first && picture == null) return 0;
             var app = new Application();
             var launcher = new Launcher(home);
+            if (picture != null && After(args, "--profile") != null) launcher.Profile(int.Parse(After(args, "--profile")));
             if (picture != null) launcher.Picture(picture, After(args, "--tab") ?? "Home");
             else app.Run(launcher.Window);
             return 0;
@@ -58,7 +60,7 @@ static class Program
     }
 }
 
-sealed class Launcher
+sealed partial class Launcher
 {
     const string Program = "game_scarlett_master.exe";
     /// The log of a warm-up (launch.ps1 -Warm).
@@ -72,6 +74,29 @@ sealed class Launcher
     };
     /// What picking a profile sets: resolution, frame rate limit (upscaler FSR, quality, both).
     static readonly string[][] Profiles = { new[] { "1920x1080", "60" }, new[] { "3840x2160", "30" }, new[] { "3840x2160", "30" } };
+    /// The card's memory in GB, the largest card's; 0 when Windows does not tell.
+    static readonly double CardMemory = LargestCard();
+    /// A card this small is full at 4K, and with the game's own amount of streamed textures at any size.
+    static readonly bool SmallCard = CardMemory > 0 && CardMemory < 10;
+    /// What profile `at` sets on this PC.
+    static string[] Sets(int at) { return Profiles[SmallCard ? 0 : at]; }
+
+    static double LargestCard()
+    {
+        double most = 0;
+        try
+        {
+            using (var cards = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+                foreach (var name in cards.GetSubKeyNames().Where(n => n.Length == 4 && n.All(char.IsDigit)))
+                    using (var card = cards.OpenSubKey(name))
+                    {
+                        var size = card == null ? null : card.GetValue("HardwareInformation.qwMemorySize");
+                        if (size is long) most = Math.Max(most, (long)size / 1073741824.0);
+                    }
+        }
+        catch (Exception) { }
+        return most;
+    }
 
     public readonly Window Window;
     readonly string home;
@@ -115,6 +140,9 @@ sealed class Launcher
         Find<Image>("Scene").MouseLeftButtonDown += drag;
         Find<Button>("Fluxer").Click += delegate { Try(() => Process.Start("https://fluxer.gg/xhFvfB8Y")); };
         Find<Button>("Kofi").Click += delegate { Try(() => Process.Start("https://ko-fi.com/cokko22")); };
+        ListenForKeys();
+        // Tab moves nothing here.
+        Window.PreviewKeyDown += (from, e) => { if (e.Key == Key.Tab) e.Handled = true; };
         Find<Button>("Min").Click += delegate { Window.WindowState = WindowState.Minimized; };
         Find<Button>("Shut").Click += delegate { Window.Close(); };
         Window.Closing += delegate(object s, System.ComponentModel.CancelEventArgs e)
@@ -144,7 +172,6 @@ sealed class Launcher
     {
         says.Text = text;
         more.Text = rest;
-        Find<StackPanel>("Setup").Visibility = text == "Ready" ? Visibility.Visible : Visibility.Collapsed;
         if (tab == "Home" || text == "Ready") { Find<Border>("Toast").Visibility = Visibility.Collapsed; return; }
         Find<TextBlock>("ToastText").Text = rest.Length == 0 ? text : text + "\n" + rest;
         Find<Border>("Toast").Visibility = Visibility.Visible;
@@ -190,7 +217,7 @@ sealed class Launcher
         {
             var ini = InTitle("settings.ini", true);
             var size = ini == null ? null : ini.Get("resolution");
-            return (size != null && size != Profiles[Picked][0]) || (options.Get("frame_rate") ?? "60") != Profiles[Picked][1]
+            return (size != null && size != Sets(Picked)[0]) || (options.Get("frame_rate") ?? "60") != Sets(Picked)[1]
                 || Effective("upscaler", "LARP_UPSCALER", "upscaler") != "fsr" || Effective("upscaler_quality", "LARP_UPSCALER_SCALE", "upscaler_mode") != "quality";
         }
     }
@@ -198,8 +225,9 @@ sealed class Launcher
     /// What Play will start with, at the end of the row under the picture.
     void Facts()
     {
-        var setup = Find<StackPanel>("Setup");
+        var setup = Find<Grid>("Setup");
         setup.Children.Clear();
+        setup.ColumnDefinitions.Clear();
         var ini = InTitle("settings.ini", true);
         var size = ini == null ? null : ini.Get("resolution");
         var scaler = Effective("upscaler", "LARP_UPSCALER", "upscaler");
@@ -208,11 +236,15 @@ sealed class Launcher
             new[] { "PROFILE", Version[1] },
             new[] { "RESOLUTION", size == null || size == "default" ? "Default" : size.Substring(size.IndexOf('x') + 1) + "p" },
             new[] { "LIMIT", (options.Get("frame_rate") ?? "60") + " fps" },
-            new[] { "UPSCALER", scaler == "fsr" ? "FSR " + (own.Get("fsr_version") ?? FromCmd("LARP_FSR_VERSION") ?? "4.1") : scaler.ToUpperInvariant() },
+            new[] { "UPSCALER", scaler == "fsr" ? "FSR " + (own.Get("fsr_version") ?? FromCmd("LARP_FSR_VERSION") ?? "4.1") : scaler == "off" ? "The game's own" : scaler.ToUpperInvariant() },
             Generation == "off" ? null : new[] { "FRAME GEN", (Generation == "xess" ? "XeSS" : Generation.ToUpperInvariant()) + (Generation == "fsr" ? "" : " " + (own.Get("frame_generation_rate") ?? "2x")) },
         }.Where(f => f != null))
         {
-            var two = new StackPanel { Margin = new Thickness(18, 0, 0, 0) };
+            // (The same room between each two.)
+            if (setup.Children.Count > 0) setup.ColumnDefinitions.Add(new ColumnDefinition());
+            var two = new StackPanel();
+            Grid.SetColumn(two, setup.ColumnDefinitions.Count);
+            setup.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             two.Children.Add(new TextBlock { Text = fact[0], FontSize = 10.5, Foreground = Brush("Muted") });
             two.Children.Add(new TextBlock { Text = fact[1], FontFamily = new FontFamily("Bahnschrift, Segoe UI"), FontSize = 15, Margin = new Thickness(0, 2, 0, 0) });
             setup.Children.Add(two);
@@ -283,6 +315,10 @@ sealed class Launcher
         Find<Button>("Warm").IsEnabled = still && Missing() == null;
         boxes.IsEnabled = still || tab == "File locations" || tab == "Console";
         console = null;
+        asked = null;
+        sift = null;
+        rows.Clear();
+        hints.Clear();
         boxes.Children.Clear();
         Facts();
         if (tab == "Home") return;
@@ -291,8 +327,10 @@ sealed class Launcher
         if (tab == "Graphics") Graphics();
         else if (tab == "Effects") Effects();
         else if (tab == "Game settings") GameSettings();
+        else if (tab == "Keybinds") Keybinds();
         else if (tab == "Console") ConsolePage();
         else Locations();
+        if (sift != null) sift();
     }
 
     void Box(string title)
@@ -316,7 +354,10 @@ sealed class Launcher
         line.Children.Add(right);
         line.Children.Add(words);
         bool first = box.Children.Count == 0 || !(box.Children[box.Children.Count - 1] is Border);
-        box.Children.Add(new Border { BorderBrush = Brush("Line"), BorderThickness = new Thickness(0, first ? 0 : 1, 0, 0), Padding = new Thickness(0, 7, 0, 7), Child = line });
+        var whole = new Border { BorderBrush = Brush("Line"), BorderThickness = new Thickness(0, first ? 0 : 1, 0, 0), Padding = new Thickness(0, 7, 0, 7), Child = line };
+        box.Children.Add(whole);
+        rows.Add(whole);
+        hints.Add(name + " " + about);
     }
 
     static string[][] Pairs(params string[] of) { return of.Select(v => v.Split('|')).ToArray(); }
@@ -365,16 +406,27 @@ sealed class Launcher
             grid.Children.Add(card);
         }
         box.Children.Add(grid);
+        var back = new Button { Content = "Use them", Style = Style("Btn"), IsEnabled = Modified };
+        back.Click += delegate { if (GameRuns()) { Look(); return; } Try(Recommended); Show(tab); Idle(); };
+        Row("Recommended settings", "Switching profiles keeps your settings. For " + Version[1] + " on this PC: "
+            + Sets(Picked)[0].Substring(Sets(Picked)[0].IndexOf('x') + 1).Replace("2160", "4K") + (Sets(Picked)[0].EndsWith("2160") ? ", " : "p, ") + Sets(Picked)[1] + " fps, FSR at Quality", back);
+
+        if (Version[0] != "series-x-pro.cmd")
+            Choices("Picture settings", "PS5 Pro: its lighting, shadows, reflections and ray tracing in this profile. Costs frames", own.Get("picture") ?? "own",
+                v => own.Set("picture", v == "own" ? null : v), "own|The profile's own", "pro|PS5 Pro");
 
         Box("Display & upscaling");
         Setting("settings.ini", true, "resolution", "Resolution", "Size of the finished picture", "", "1280x720|720p", "1920x1080|1080p", "2560x1440|1440p", "3840x2160|4K");
-        Choices("Frame rate limit", "The most the game aims for", options.Get("frame_rate") ?? "60", v => { options.Set("frame_rate", v); own.Set("world_fps", v); }, "30|30 fps", "60|60 fps", "120|120 fps", "240|240 fps");
+        Choices("Frame rate limit", "The most the game aims for", options.Get("frame_rate") ?? "60", v => { options.Set("frame_rate", v); own.Set("world_fps", v); }, "30|30 fps", "40|40 fps", "60|60 fps", "120|120 fps", "240|240 fps");
         Setting("menu_style.ini", false, "display_mode", "Display mode", null, "borderless", "windowed|Window", "borderless|Borderless");
+        var wide = new[] { "default|The game's own", "90|90\u00b0", "95|95\u00b0", "100|100\u00b0", "105|105\u00b0", "110|110\u00b0", "120|120\u00b0" };
+        Choices("Field of view", "New: how much you see to the sides. Wider costs some frames", options.Get("field_of_view") ?? "default", v => options.Set("field_of_view", v), wide);
+        Choices("Field of view, first person", "For the first-person view (F7 in the game)", options.Get("first_person_fov") ?? "default", v => options.Set("first_person_fov", v), wide);
         ComboBox quality = null, version = null;
         bool many = Generation == "dlss" || Generation == "mvfg" || Generation == "xess";
-        var scalers = new List<string> { "off|Off", "fsr|FSR" };
+        var scalers = new List<string> { "off|The game's own", "fsr|FSR" };
         if (File.Exists(At(@"bin\dlss\nvngx_dlss.dll"))) scalers.Add("dlss|DLSS");
-        Choices("Upscaler", scalers.Count > 2 ? "DLSS works on NVIDIA cards only" : "Draws the game smaller and enlarges it", Effective("upscaler", "LARP_UPSCALER", "upscaler"),
+        Choices("Upscaler", "The game's own always draws at two thirds of the size and is blurrier. For the full size: FSR with quality Native" + (scalers.Count > 2 ? ". DLSS works on NVIDIA cards only" : ""), Effective("upscaler", "LARP_UPSCALER", "upscaler"),
             v =>
             {
                 own.Set("upscaler", v);
@@ -428,17 +480,40 @@ sealed class Launcher
     /// The page anew, once the control that changed is done with its own event.
     void Again() { Window.Dispatcher.BeginInvoke(new Action(() => Show(tab))); }
 
-    void Profile(int at)
+    /// Another profile: only what the game takes itself for changes. What was picked on these pages stays; the
+    /// profile's own values (Sets) go where nothing was picked yet, and everywhere with Recommended().
+    internal void Profile(int at)
     {
+        // (What the rows show may be the old profile's .cmd's own: kept as if picked, before the .cmd changes.)
+        foreach (var k in new[] { new[] { "upscaler", "LARP_UPSCALER", "upscaler" }, new[] { "upscaler_quality", "LARP_UPSCALER_SCALE", "upscaler_mode" }, new[] { "sharpening", "LARP_SHARPENING", "" }, new[] { "fsr_version", "LARP_FSR_VERSION", "" } })
+        {
+            var shown = own.Get(k[0]) == null ? Effective(k[0], k[1], k[2]) : "";
+            if (shown.Length != 0 && shown != "default") own.Set(k[0], shown);
+        }
+        if (own.Get("world_fps") == null) own.Set("world_fps", options.Get("frame_rate") ?? Sets(at)[1]);
         own.Set("mode", Versions[at][0]);
         var ini = InTitle("settings.ini", true);
-        if (ini != null) ini.Set("resolution", Profiles[at][0]);
-        options.Set("frame_rate", Profiles[at][1]);
-        own.Set("world_fps", Profiles[at][1]);
+        var size = ini == null ? null : ini.Get("resolution");
+        if (ini != null && (size == null || size == "default")) ini.Set("resolution", Sets(at)[0]);
+        if (options.Get("frame_rate") == null) options.Set("frame_rate", Sets(at)[1]);
+        // (No row shows this one. A number put there by hand stays.)
+        var budget = options.Get("stream_budget");
+        if (budget == null || budget == "default" || budget == "3000") options.Set("stream_budget", Budget(at));
+    }
+
+    /// The most streamed textures and geometry: a card of 8 GB fills up with the Series S's own amount.
+    static string Budget(int at) { return at == 0 || SmallCard ? "3000" : "default"; }
+
+    /// The picked profile's own values in place of what was picked.
+    void Recommended()
+    {
+        var ini = InTitle("settings.ini", true);
+        if (ini != null) ini.Set("resolution", Sets(Picked)[0]);
+        options.Set("frame_rate", Sets(Picked)[1]);
+        own.Set("world_fps", Sets(Picked)[1]);
         own.Set("upscaler", "fsr");
         own.Set("upscaler_quality", "quality");
-        // (A card of 8 GB fills up with the Series S's own amount.)
-        options.Set("stream_budget", at == 0 ? "3000" : "default");
+        options.Set("stream_budget", Budget(Picked));
     }
 
     /// The screen effects launch.ps1 can leave out: key in heatwave.ini, name, a word about it, and whether a Series S
@@ -451,6 +526,7 @@ sealed class Launcher
         new[] { "effect_heat_haze", "Heat haze", "The air shimmers over hot ground", "off" },
         new[] { "effect_film_grain", "Film grain", "Fine noise over the picture, as on film", "on" },
         new[] { "effect_lens_flares", "Lens flares", "Reflections of bright lights in the lens", "on" },
+        new[] { "effect_chromatic_aberration", "Chromatic aberration", "Coloured fringes, as of a cheap lens", "on" },
     };
 
     string Shown(string[] effect) { return own.Get(effect[0]) ?? (Picked == 0 ? effect[3] : "on"); }
@@ -472,6 +548,9 @@ sealed class Launcher
             var key = e[0];
             Choices(e[1], e[2], Shown(e), v => { own.Set(key, v); Again(); }, "on|On", "off|Off");
         }
+        Box("Bloom");
+        Choices("Strength", "The glow around lamps, signs and the sun", own.Get("bloom") ?? "1", v => own.Set("bloom", v == "1" ? null : v),
+            "0|Off", "0.25|0.25", "0.5|0.5", "0.75|0.75", "1|The game's own", "1.5|1.5", "2|2");
         Box("Motion blur");
         if (blur == null) { Row("Motion blur", "Here after the first start of the game", new Border()); return; }
         Setting("settings.ini", true, "motion_blur", "Motion blur", "Smears what moves fast", "default", "default|The game's own", "on|On", "off|Off");
@@ -495,6 +574,7 @@ sealed class Launcher
             tabs.Children.Add(t);
         }
         boxes.Children.Add(tabs);
+        Search("Search settings");
         Box(null);
         if (part == "Controls") { Controls(); return; }
         using (var r = new StreamReader(Resource("menu.tsv"), Encoding.UTF8))
@@ -522,7 +602,7 @@ sealed class Launcher
         row("invert_y", "Invert mouse up and down", "0", new[] { "0|Off", "1|On" });
         row("wheel_invert", "Invert mouse wheel", "0", new[] { "0|Off", "1|On" });
         row("vehicle_auto_center", "Camera re-centres in vehicles", "1", new[] { "1|On", "auto|Auto", "0|Off" });
-        box.Children.Add(new TextBlock { Text = "Keys are changed in the game, in the F10 menu.", FontSize = 12, Foreground = Brush("Muted"), Margin = new Thickness(0, 10, 0, 0) });
+        box.Children.Add(new TextBlock { Text = "The keys have a page of their own: Keybinds.", FontSize = 12, Foreground = Brush("Muted"), Margin = new Thickness(0, 10, 0, 0) });
     }
 
     // ---- the console
@@ -741,8 +821,9 @@ sealed class Launcher
                 else Say("Compiling was stopped", "What it had compiled is kept. The log is " + WarmLog + ".");
                 return;
             }
-            Window.WindowState = WindowState.Normal;
-            if (early) Say("The game stopped right after its start", "The newest log in the Logs folder says why (code " + code + ").");
+            // (It stays where it is, minimized: what the player goes to next is theirs. A start that failed only
+            // blinks in the taskbar.)
+            if (early) { Say("The game stopped right after its start", "The newest log in the Logs folder says why (code " + code + ")."); Blink(); }
         }
         else if (game != running)
         {
@@ -758,6 +839,20 @@ sealed class Launcher
         if (!File.Exists(file)) yield break;
         using (var r = new StreamReader(new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)))
             for (var l = r.ReadLine(); l != null; l = r.ReadLine()) yield return l;
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    struct Flash { public uint Size; public IntPtr Window; public uint Flags, Count, Every; }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool FlashWindowEx(ref Flash how);
+
+    /// The taskbar button, three times.
+    void Blink()
+    {
+        var how = new Flash { Window = new WindowInteropHelper(Window).Handle, Flags = 2, Count = 3 };
+        how.Size = (uint)System.Runtime.InteropServices.Marshal.SizeOf(how);
+        FlashWindowEx(ref how);
     }
 
     /// How far the warm-up is, from the line the game writes every half minute (into .err while it runs).

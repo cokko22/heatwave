@@ -20,7 +20,7 @@ Heatwave started from larp v1.2.3-amd (gamingwithhomie) in December 2026. Some 3
 
 - **A launcher and a setup program.** No .cmd files or .ini files to edit: profile, resolution, upscaler, frame generation and folders are picked in a window, and shaders can be compiled with the game closed.
 - **XeSS frame generation**, 2x to 4x, through OptiScaler, as a choice in the launcher. OptiScaler is loaded only while it is picked or switched on by itself (its menu: Insert), so FSR 4 runs untouched otherwise.
-- **An Effects page in the launcher**: depth of field, vignettes, heat haze, film grain, lens flares and motion blur, each on or off. Only the few shaders that have the effect are made again, not all of them.
+- **An Effects page in the launcher**: depth of field, vignettes, heat haze, film grain, lens flares, chromatic aberration and motion blur, each on or off, and the strength of the bloom. Only the few shaders that have the effect are made again, not all of them.
 - **Resizable BAR on Windows 10** for AMD cards. Direct3D offers it to programs only from Windows 11 24H2 on; Heatwave uses the AMD driver's own per-game way. On the test PC the card read upload memory at 75 to 100 GB/s in place of 14.
 - **Shorter shaders on AMD cards.** The translator writes less code for the same result: the console's own instructions where the card has them, wave sizes as on the console, no needless loops. The changes were held against 270 of the game's real programs.
 - **A short first start.** The game waits for the 8,000 or so shaders that play really uses, not for all 100,000; the rest are compiled beside it, or all at once from the launcher (about 15 minutes on the test PC).

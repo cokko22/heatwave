@@ -43,6 +43,10 @@ impl Meter {
             let (w, h) = crate::dlss::render_size(output.0 as i32, output.1 as i32);
             (w as u32, h as u32)
         });
+        // The title's own upscaler (not a Series S's, whose size is not known here) draws at two thirds: shown
+        // as the output's size, 720 lines passed for 1080 (2026-12-26).
+        let own = crate::console::current() != crate::console::Console::SeriesS;
+        let render = render.or_else(|| own.then_some((output.0 * 2 / 3, output.1 * 2 / 3)));
         Vitals {
             gpu_name: crate::host::host().and_then(|h| h.adapter_name()).unwrap_or_default(),
             cpu_name: self.cpu_name.clone(),

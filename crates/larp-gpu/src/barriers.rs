@@ -1067,7 +1067,11 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
+        // (Into the unordered access layout or out of it with its contents: its twin is needed.)
+        let unordered = r.layout.map(|l| l == LAYOUT_UNORDERED_ACCESS);
+        let twinned = unordered[0] != unordered[1] && r.layout[1] != LAYOUT_UNDEFINED;
+        let side_of = if twinned { crate::resource::host_side_with_twin } else { crate::resource::host_side };
+        let Some((copy, twin)) = (!resource.is_null()).then(|| side_of(resource)).flatten() else {
             self.refused += 1;
             return;
         };
@@ -1085,12 +1089,15 @@ impl Read {
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
         let at = self.copy_index(&copy);
-        if let Some(twin) = twin {
-            // The shaders' unordered access is the twin's, a texture the
-            // entry does not name: its sync and access also as a global
-            // barrier, which orders the twin's writes and reads as the
-            // entry orders the depth texture's.
+        // The shaders' unordered access is the twin's, a texture the
+        // entry does not name: its sync and access also as a global
+        // barrier, which orders the twin's writes and reads as the
+        // entry orders the depth texture's. (Of one not made yet too: a list
+        // recorded later and run ahead of this one may make and write it.)
+        if twin.is_some() || depth_unordered {
             self.take(Global { sync: r.sync, access: r.access });
+        }
+        if let Some(twin) = twin {
             let [from, to] = r.layout;
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((true, at, twin, r.sub, self.textures.len()));
@@ -1104,7 +1111,7 @@ impl Read {
         // A shadow map sharing its memory with others (`crate::depthslots`):
         // one taken into use with no wait waits for the work ahead of it,
         // which may read or write another there.
-        if depth_unordered && copy.pooled() && before.2 == SYNC_NONE {
+        if before.2 == SYNC_NONE && copy.pooled() && (depth_unordered || crate::resource::shadow_map(resource)) {
             before.2 = SYNC_ALL;
         }
         // (What a drawn image's way through the common layout costs: the module's bench of texture barriers.)

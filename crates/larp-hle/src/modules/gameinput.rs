@@ -740,6 +740,48 @@ unsafe impl Sync for Hub {}
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
+/// Set when a key or mouse button has just changed, for the poll thread to read
+/// it now and not at its next turn, up to [`POLL`] later.
+static CHANGED: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// The window's messages, after they were seen to: a key or a mouse button wakes
+/// the poll thread. (Mouse movement does not: it comes up to 8,000 times a second,
+/// and the camera takes it by itself.)
+pub(crate) fn wake_for(message: u32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if matches!(
+        message,
+        wm::WM_KEYDOWN | wm::WM_KEYUP | wm::WM_SYSKEYDOWN | wm::WM_SYSKEYUP
+            | wm::WM_LBUTTONDOWN | wm::WM_LBUTTONUP | wm::WM_RBUTTONDOWN | wm::WM_RBUTTONUP
+            | wm::WM_MBUTTONDOWN | wm::WM_MBUTTONUP | wm::WM_XBUTTONDOWN | wm::WM_XBUTTONUP
+    ) {
+        *lock(&CHANGED.0) = true;
+        CHANGED.1.notify_one();
+    }
+}
+
+/// Until the next poll is due: [`POLL`], or less when something was pressed.
+fn wait_for_poll() {
+    let changed = lock(&CHANGED.0);
+    let (mut changed, _) = CHANGED
+        .1
+        .wait_timeout_while(changed, POLL, |changed| !*changed)
+        .unwrap_or_else(PoisonError::into_inner);
+    *changed = false;
+}
+
+#[test]
+fn a_key_wakes_the_poll_at_once_and_the_mouse_moving_does_not() {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    wake_for(wm::WM_INPUT);
+    wake_for(wm::WM_MOUSEMOVE);
+    assert!(!*lock(&CHANGED.0));
+    wake_for(wm::WM_KEYDOWN);
+    assert!(*lock(&CHANGED.0));
+    wait_for_poll();
+    assert!(!*lock(&CHANGED.0), "once");
+}
+
 /// Microseconds, the clock of every timestamp we hand out.
 fn now() -> u64 {
     START.elapsed().as_micros() as u64
@@ -786,7 +828,7 @@ impl Hub {
             larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
             loop {
-                std::thread::sleep(POLL);
+                wait_for_poll();
                 hub.poll();
             }
         });

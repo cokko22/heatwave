@@ -105,6 +105,7 @@ struct Lane<'a> {
     shared: Map<(u32, Vec<u32>), u32>,
     calls: Map<u32, u32>,
     shifts: std::collections::HashSet<u32>,
+    lists: std::collections::HashSet<u32>,
 }
 
 impl Lane<'_> {
@@ -138,19 +139,26 @@ impl Lane<'_> {
     }
 
     fn load(&mut self, view: u32, byte: u32) -> u32 {
-        // No view reaches 2 GiB: past its end a read gives zero, and a write goes nowhere.
-        if byte >= 1 << 31 {
+        // No view shows more than this: past its end a read gives zero, and a write goes nowhere.
+        if u64::from(byte) >= super::super::CONSTANTS_REACH {
             return 0;
         }
         // The bytes a host view begins early by.
         if self.shifts.contains(&view) {
-            return mix(&[byte, self.seed, 253]) % 16 * 4;
+            // (A slot's number says it, `descriptor::stage::class`.)
+            return byte / 4 % 4 * 4;
+        }
+        // The words of the stage's lists: a slot of the heap below the heap view's second place, or an
+        // offset in the heap view.
+        if self.lists.contains(&view) {
+            let w = mix(&[byte, self.seed, 252]);
+            return if w >> 31 != 0 { w & (super::super::CONSTANTS_IN_HEAP | 0x07FF_0000) } else { w % 999_998 };
         }
         self.memory.get(&(view, byte / 4)).copied().unwrap_or_else(|| number(mix(&[view, byte / 4, self.seed])))
     }
 
     fn store(&mut self, view: u32, byte: u32, x: u32) {
-        if byte >= 1 << 31 {
+        if u64::from(byte) >= super::super::CONSTANTS_REACH {
             return;
         }
         self.memory.insert((view, byte / 4), x);
@@ -251,8 +259,9 @@ impl Lane<'_> {
             54 => fl(f(1) * f(3) + f(2) * f(4)),
             55 => fl(f(1) * f(4) + f(2) * f(5) + f(3) * f(6)),
             56 => fl(f(1) * f(5) + f(2) * f(6) + f(3) * f(7) + f(4) * f(8)),
-            57 | 217 => { let w: Vec<u32> = args.iter().flat_map(|a| match a { X::I(x) => vec![*x as u32], X::S(s) => s.iter().map(X::u).collect() }).collect(); { let h = mix(&w); if w.get(1) == Some(&u32::from(super::super::SLOT_SHIFTS)) && w.get(4) == Some(&0) { self.shifts.insert(h); } i(h) } }
-            218 => i(mix(&[u(1), 218 + u(2)])),
+            57 | 217 => { let w: Vec<u32> = args.iter().flat_map(|a| match a { X::I(x) => vec![*x as u32], X::S(s) => s.iter().map(X::u).collect() }).collect(); { let h = mix(&w); if w.get(1) == Some(&u32::from(super::super::SLOT_SHIFTS)) && w.get(4) == Some(&0) { self.shifts.insert(h); } if w.get(1) == Some(&u32::from(super::super::shader::SLOT_TABLES)) && w.get(4) == Some(&0) { self.lists.insert(h); } i(h) } }
+            // (The heap view has two places.)
+            218 => i(mix(&[if u(2) == 0 && u(1) == 999_998 { 606_783 } else { u(1) }, 218 + u(2)])),
             216 => {
                 if let Some(X::S(p)) = args.get(2) {
                     self.kinds.insert(u(1), p[0].u());
@@ -519,7 +528,7 @@ impl Lane<'_> {
 pub(super) fn each_lane(m: &Module) {
     let Some(lanes) = LANES.with(|l| *l.borrow()) else { return };
     for seed in 1..=lanes {
-        let mut l = Lane { m, seed, vals: Map::new(), kinds: Map::new(), wrote: BTreeMap::new(), memory: Map::new(), texels: Map::new(), shared: Map::new(), calls: Map::new(), shifts: Default::default() };
+        let mut l = Lane { m, seed, vals: Map::new(), kinds: Map::new(), wrote: BTreeMap::new(), memory: Map::new(), texels: Map::new(), shared: Map::new(), calls: Map::new(), shifts: Default::default(), lists: Default::default() };
         // (Each lane its own memory, so that lanes take different ways.)
         l.memory.reserve(64);
         let end = l.run();

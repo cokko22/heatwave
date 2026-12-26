@@ -121,8 +121,8 @@ fn pool_bytes() -> u64 {
     mb << 20
 }
 
-/// [`pool_bytes`] by default. Not measured: the triangles alive (a copy is 36 bytes a
-/// triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
+/// [`pool_bytes`] by default. Not measured: the triangles alive (a copy is at most 36 bytes
+/// a triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
 const POOL_MB: u64 = 512;
 
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
@@ -134,8 +134,9 @@ const POOL_CHUNK: u64 = 1 << 20;
 const BLOCK_CHUNK: u64 = 64 << 10;
 
 /// The root UAV `u<SLOT_POOL> space1` of a replacement that declares positions: the pool
-/// ([`Range`]), read only.
-pub(crate) const SLOT_POOL: u8 = 254;
+/// ([`Range`]), read only. (254 until 2026-12-25, when a copy was 36 bytes a triangle throughout: a
+/// container made for that binds a slot nobody declares and is refused, not misread.)
+pub(crate) const SLOT_POOL: u8 = 255;
 /// The root UAV `u<SLOT_INSTANCES + k> space1`: the instance array of the top level bound at
 /// `t<SLOT_RTAS + k>` (in the pool, read only), beside the structure view `k`.
 pub(crate) const SLOT_INSTANCES: u8 = larp_shader::emit::sites::SLOT_RTAS;
@@ -413,8 +414,9 @@ const fn counts_heap_for(diagnostics: bool) -> CountsHeap {
 /// an array before anything reads it, so a chunk mapped anew holds nothing that is read.
 ///
 /// A copy: dword 0 the geometries G, dwords 1 to G the first triangle of each geometry, dword
-/// G + 1 the triangles; from byte 4 (G + 2) 36 bytes a triangle, its three vertices' float3 in
-/// the order of its indices, after the geometry's Transform3x4 (the bottom level's space). An
+/// G + 1 the triangles, then a dword a geometry, where its data starts in the copy, bit 0 set where
+/// its triangles share vertices ([`Layout`]); the vertices' float3 are those after the geometry's
+/// Transform3x4 (the bottom level's space). An
 /// array: one dword an instance, in the top level's instance order: the pool offset of the
 /// copy of the bottom level the instance names, or [`NONE`].
 pub(crate) struct Range {
@@ -585,13 +587,46 @@ fn triangles_of(d: &D3D12_RAYTRACING_GEOMETRY_DESC) -> u32 {
     }
 }
 
+/// Where a geometry's data lies in a copy ([`Range`]) and in which of two forms, the smaller one:
+/// - `shared`: three 16-bit indices a triangle in the order the build has them, the whole on 4
+///   bytes, then each vertex of the geometry once (12 bytes);
+/// - else 36 bytes a triangle, its three vertices' float3 (no indices, more than 65,536 vertices,
+///   or a vertex buffer much larger than what the triangles use).
+///
+/// Both hold the same floats. (All were of the second form until 2026-12-25: 330 to 390 MB with the
+/// PS5 Pro settings.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Layout {
+    start: u32,
+    shared: bool,
+}
+
+/// The bytes the indices of `triangles` take in a shared layout.
+fn index_bytes(triangles: u32) -> u64 {
+    (6 * u64::from(triangles)).next_multiple_of(4)
+}
+
+/// The layout of a geometry whose data starts at `at` in its copy, and where the next one's starts.
+fn layout(d: &D3D12_RAYTRACING_GEOMETRY_DESC, at: u64) -> (Layout, u64) {
+    // SAFETY: triangle descriptions (`geometry` makes only those).
+    let t = unsafe { d.Anonymous.Triangles };
+    let triangles = triangles_of(d);
+    let flat = 36 * u64::from(triangles);
+    let shared = index_bytes(triangles) + 12 * u64::from(t.VertexCount);
+    let share = t.IndexFormat != DXGI_FORMAT_UNKNOWN && t.VertexCount <= 1 << 16 && shared < flat;
+    (Layout { start: at as u32, shared: share }, at + if share { shared } else { flat })
+}
+
+/// The bytes of a copy's header: the geometries, their first triangles and the triangles, their starts.
+fn header_len(geometries: usize) -> u64 {
+    4 * (2 * geometries as u64 + 2)
+}
+
 /// The bytes of a copy of `geometries`, with their triangles.
 fn copy_len(geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> (u64, u64) {
     let triangles: u64 = geometries.iter().map(|g| u64::from(triangles_of(g))).sum();
-    (
-        4 * (geometries.len() as u64 + 2) + 36 * triangles,
-        triangles,
-    )
+    let len = geometries.iter().fold(header_len(geometries.len()), |at, g| layout(g, at).1);
+    (len, triangles)
 }
 
 /// Positions' counts ([`POS`]): copies written (and of them in their own range again), their
@@ -2962,6 +2997,33 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     record(list, jobs, true);
 }
 
+/// Whether the pass that writes the instance array at `at` of the pool waits for the work before it: the
+/// call's first one, and one that writes an array the call has written since the last wait. `written` holds those.
+fn waits_before(written: &mut Vec<u64>, at: u64) -> bool {
+    let waits = written.is_empty() || written.contains(&at);
+    if waits {
+        written.clear();
+    }
+    written.push(at);
+    waits
+}
+
+/// The room `count` instances take in the call's buffer: 64 bytes each, the next top level's beginning on
+/// 256 (a build wants its descriptions on 16).
+fn instances_len(count: u32) -> u64 {
+    (u64::from(count) * 64).next_multiple_of(256)
+}
+
+/// Says each set of build flags the title gives once for each kind of build (0 top level, 1 update, 2 whole).
+fn flags_seen(kind: usize, flags: u32) {
+    static SAID: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+    let bit = 1u64 << (flags & 0x3F);
+    if SAID[kind].load(Ordering::Relaxed) & bit == 0 && SAID[kind].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        let kind = ["a top level", "an update", "a whole build"][kind];
+        tracing::info!(flags = format_args!("{flags:#x}"), kind, "host ray tracing: build flags (1 updatable, 2 compactable, 4 fast trace, 8 fast build, 0x10 little memory, 0x20 an update)");
+    }
+}
+
 /// The flags a prebuilt structure is built with, `flags` the title's. On the console it was made
 /// offline, better than any built there while the game runs (GDKX, "Best practices for raytracing":
 /// split triangles, a full search for quads), and a rehydrate only fills it in; ours is built here
@@ -4227,11 +4289,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     written.extend(out.into_iter().chain(kept_out));
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array.
-    let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Ranges>)> = Vec::new();
+    // (job, the card address of its instances, and what they name)
+    let mut tables: Vec<(usize, u64, Arc<Holds>, Arc<Ranges>)> = Vec::new();
+    // One buffer for all of the call's instances: each top level had one of its own made.
+    let instance_bytes = |j: &Job| if j.top && j.instances.is_some() { instances_len(j.count) } else { 0 };
+    let all: u64 = jobs.iter().map(instance_bytes).sum();
+    let instances_out = (all > 0)
+        .then(|| buffer(all, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances"))
+        .flatten();
+    // SAFETY: a live buffer.
+    let mut instances_at = instances_out.as_ref().map(|o| unsafe { o.GetGPUVirtualAddress() });
     // The table as this list has it already (it stays the list's until its reset), and its two card
     // addresses: the title builds five top levels a frame, several in one call, and each had some
     // 180 KB copied for it anew.
     let mut copied_table: Option<(Arc<Live>, u64, u64)> = None;
+    // The instance arrays written by this call's passes so far.
+    let mut arrays_written: Vec<u64> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -4245,13 +4318,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let Some(out) = buffer(
-            u64::from(job.count) * 64,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            "ray tracing instances",
-        ) else {
+        let Some(next) = instances_at.as_mut() else {
             continue;
         };
+        let out = *next;
         let live = live();
         let (holds, ranges) = (live.holds.clone(), live.ranges.clone());
         let (table_gpu, offsets_gpu) = match &copied_table {
@@ -4273,6 +4343,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 (table_gpu, offsets_gpu)
             }
         };
+        crate::cardzones::own(l, "layer: ray tracing's instance passes");
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
@@ -4292,24 +4363,29 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.SetComputeRootShaderResourceView(2, table_gpu);
             l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
             l.list
-                .SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
+                .SetComputeRootUnorderedAccessView(4, out);
             l.list.SetComputeRootUnorderedAccessView(
                 5,
                 ready.misses_gpu,
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list
-                .ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+            // read it. (Once for the call's passes: each writes an array of its own, and with the wait
+            // before every one of them they ran one after the other.)
+            if waits_before(&mut arrays_written, array.at) {
+                l.list
+                    .ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+            }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.misses);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
-        tables.push((k, out.clone(), holds, ranges));
-        written.push(out);
+        tables.push((k, out, holds, ranges));
+        *next += instances_len(job.count);
     }
+    // (made for passes that all fell away, it is written by none and only let go of)
+    written.extend(instances_out.filter(|_| !tables.is_empty()));
     if !written.is_empty() {
         let mut barriers = Vec::with_capacity(written.len() + 2);
         barriers.push(uav_barrier_for(&ready.misses));
@@ -4396,7 +4472,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             // SAFETY: a live buffer.
             let same = rehydrate && job.key.is_some() && mapped.as_ref().is_some_and(|s| s.7 == job.key);
-            let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
+            let instance_descs = instances.map_or(0, |t| t.1);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             let updating = flags & 0x20 != 0;
@@ -4604,6 +4680,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 _ => C_BUILDS,
             };
             C[counter].fetch_add(1, Ordering::Relaxed);
+            if !rehydrate {
+                flags_seen(if job.top { 0 } else if updating { 1 } else { 2 }, inputs.Flags.0 as u32);
+            }
             #[cfg(feature = "diagnostics")]
             if job.top {
                 let described = Arc::new(std::mem::take(&mut job.described));
@@ -4980,10 +5059,14 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
 pub(crate) fn compact_line() -> String {
     let n = |i: usize| PRE_COMPACT[i].load(Ordering::Relaxed);
     let reused = |i: usize| REUSE[i].load(Ordering::Relaxed);
+    let copies = ranges().as_ref().map_or([0; 3], |p| [p.copy_bytes >> 20, p.triangles, (36 * p.triangles) >> 20]);
     format!(
-        "host ray tracing: {} prebuilt structures compacted, {} MB to {} MB; {} left as they were, {} rebuilt before their move; \
+        "host ray tracing: positions of {} triangles in {} MB (36 bytes each: {} MB); {} prebuilt structures compacted, {} MB to {} MB; {} left as they were, {} rebuilt before their move; \
          of {} asked for {} stood there built and unchanged, {} were kept from before, {} were built again before the card was \
          known to have built them; {} ended with their memory",
+        copies[1],
+        copies[0],
+        copies[2],
         n(0),
         n(1) >> 20,
         n(2) >> 20,
@@ -5262,13 +5345,26 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
     l.used_pipeline(&"[layer: position copies]".into());
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
-    let align = |a: u64| (a & !15, (a & 15) as u32);
     for (k, range) in writes {
-        let job = &jobs[*k];
-        let geometries = job.geometries.len() as u32;
-        let mut first = 0u32;
-        for (g, d) in job.geometries.iter().enumerate() {
+        let triangles = write_copy(copies, l, &jobs[*k].geometries, range.at);
+        l.hold(Box::new(range.clone()));
+        POS[X_WRITTEN].fetch_add(1, Ordering::Relaxed);
+        POS[X_TRIANGLES].fetch_add(u64::from(triangles), Ordering::Relaxed);
+    }
+}
+
+/// One copy of [`write_copies`], of `list`'s geometries at `at` in the pool, with [`TRIANGLES`] bound;
+/// its triangles.
+fn write_copy(copies: &Copies, l: &HostList, list: &[D3D12_RAYTRACING_GEOMETRY_DESC], at: u64) -> u32 {
+    let align = |a: u64| (a & !15, (a & 15) as u32);
+    let geometries = list.len() as u32;
+    let mut first = 0u32;
+    let mut next = header_len(list.len());
+    {
+        for (g, d) in list.iter().enumerate() {
             let triangles = triangles_of(d);
+            let (place, end) = layout(d, next);
+            next = end;
             // SAFETY: triangle descriptions (`geometry` makes only those).
             let t = unsafe { d.Anonymous.Triangles };
             let index_size = match t.IndexFormat {
@@ -5294,7 +5390,9 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             } else {
                 any
             });
-            let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
+            // (A shared layout's thread writes a vertex and the indices of two triangles.)
+            let steps = if place.shared { t.VertexCount.max(triangles.div_ceil(2)) } else { triangles };
+            let groups = steps.div_ceil(64).clamp(1, MOST_GROUPS);
             let constants = [
                 triangles,
                 first,
@@ -5309,8 +5407,8 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
                 u32::from(t.Transform3x4 != 0),
                 tbias,
                 groups * 64,
-                0,
-                0,
+                place.start,
+                u32::from(place.shared),
                 0,
             ];
             // SAFETY: an open list; the inputs live while the list holds them (their copies, the
@@ -5326,15 +5424,13 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
                 l.list.SetComputeRootShaderResourceView(2, ib);
                 l.list.SetComputeRootShaderResourceView(3, tf);
                 l.list
-                    .SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
+                    .SetComputeRootUnorderedAccessView(4, copies.gpu + at);
                 l.list.Dispatch(groups, 1, 1);
             }
             first += triangles;
         }
-        l.hold(Box::new(range.clone()));
-        POS[X_WRITTEN].fetch_add(1, Ordering::Relaxed);
-        POS[X_TRIANGLES].fetch_add(u64::from(first), Ordering::Relaxed);
     }
+    first
 }
 
 /// Counts (diagnostics) the instances of a top-level build (`described`, as the call read them)
@@ -5742,7 +5838,7 @@ cbuffer C : register(b0) {
     uint triangles; uint first; uint geometry; uint geometries;
     uint format; uint stride; uint vertices; uint vbias;
     uint index_size; uint ibias; uint transform; uint tbias;
-    uint threads; uint unused0; uint unused1; uint unused2;
+    uint threads; uint start; uint shared_vertices; uint unused;
 };
 ByteAddressBuffer vb : register(t0);
 ByteAddressBuffer ib : register(t1);
@@ -5781,6 +5877,10 @@ uint index_of(uint k) {
     }
     return ib.Load(ibias + 4u * k);
 }
+// (A vertex past the last reads as the last, as `vertex` has it.)
+uint3 corners(uint t) {
+    return min(uint3(index_of(3u * t), index_of(3u * t + 1u), index_of(3u * t + 2u)), vertices - 1u);
+}
 float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
     if (transform == 0u) return p;
     return float3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
@@ -5791,21 +5891,35 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (geometry == 0u) outb.Store(0u, geometries);
         outb.Store(4u + 4u * geometry, first);
         if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
+        outb.Store(4u * (geometries + 2u) + 4u * geometry, start | shared_vertices);
     }
     float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
-    if (transform != 0u && id.x < triangles) {
+    if (transform != 0u) {
         r0 = asfloat(tf.Load4(tbias));
         r1 = asfloat(tf.Load4(tbias + 16u));
         r2 = asfloat(tf.Load4(tbias + 32u));
     }
-    uint area = 4u * (geometries + 2u);
+    if (shared_vertices != 0u) {
+        uint after = start + ((6u * triangles + 3u) & ~3u);
+        for (uint v = id.x; v < vertices; v += threads) outb.Store3(after + 12u * v, asuint(placed(vertex(v), r0, r1, r2)));
+        for (uint n = id.x; 2u * n < triangles; n += threads) {
+            uint3 a = corners(2u * n);
+            if (2u * n + 1u < triangles) {
+                uint3 b = corners(2u * n + 1u);
+                outb.Store3(start + 12u * n, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
+            } else {
+                outb.Store2(start + 12u * n, uint2(a.x | (a.y << 16), a.z));
+            }
+        }
+        return;
+    }
     for (uint t = id.x; t < triangles; t += threads) {
         float3 p0 = placed(vertex(index_of(3u * t)), r0, r1, r2);
         float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
         float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
-        uint at = area + 36u * (first + t);
+        uint at = start + 36u * t;
         outb.Store3(at, asuint(p0));
         outb.Store3(at + 12u, asuint(p1));
         outb.Store3(at + 24u, asuint(p2));
@@ -7065,6 +7179,14 @@ mod live_parts_tests {
     };
 
     #[test]
+    fn instance_passes_wait_once_a_call_unless_an_array_is_written_twice() {
+        let mut written = Vec::new();
+        assert_eq!([64, 128, 256].map(|at| super::waits_before(&mut written, at)), [true, false, false]);
+        // The second write of an array waits; those behind it stand after that wait.
+        assert_eq!([128, 64, 128].map(|at| super::waits_before(&mut written, at)), [true, false, true]);
+    }
+
+    #[test]
     fn updates_of_compacted_structures_write_no_compacted_size() {
         use super::{ALLOW_COMPACTION, ALLOW_UPDATE, takes_size};
         let flags = ALLOW_UPDATE | ALLOW_COMPACTION;
@@ -7433,7 +7555,7 @@ mod live_parts_tests {
             .find("for (uint t = id.x;")
             .expect("triangle loop present");
         let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
-        assert!(before_loop.contains("if (transform != 0u && id.x < triangles)"));
+        assert!(before_loop.contains("if (transform != 0u)"));
         assert_eq!(before_loop.matches("tf.Load4(").count(), 3);
         assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
 
@@ -7789,6 +7911,236 @@ mod build_bench {
 mod few_builds_bench {
     use super::*;
 
+    /// Top levels of the title's sizes by their build flags, one and five at a time; and a frame's updates in one
+    /// group, two and three (a wait between groups, as between the title's calls).
+    #[test]
+    #[ignore = "a measurement on the card"]
+    fn top_levels_by_flags_and_updates_by_groups() {
+        let host = host().expect("a device");
+        let device: ID3D12Device5 = host.device.cast().unwrap();
+        // SAFETY: plain D3D12 calls on objects of the test's, waited for before they go.
+        unsafe {
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let frequency = queue.GetTimestampFrequency().unwrap() as f64;
+            let make = |kind, size: u64, state, flags| {
+                let mut r: Option<ID3D12Resource> = None;
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: size.max(256),
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r).unwrap();
+                r.unwrap()
+            };
+            let card = |size, state| make(D3D12_HEAP_TYPE_DEFAULT, size, state, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            // A bumpy sheet of 64 x 32 quads a mesh: 4,096 triangles, its first ones a smaller mesh.
+            const MOST: u32 = 32;
+            const VERTICES: u32 = 65 * 33;
+            let mut vertices: Vec<[f32; 3]> = Vec::new();
+            for m in 0..MOST {
+                for v in 0..VERTICES {
+                    let (x, z) = (v % 65, v / 65);
+                    let h = (v.wrapping_mul(2_654_435_761).wrapping_add(m * 97) >> 24) as f32 / 512.0;
+                    vertices.push([x as f32, h, z as f32]);
+                }
+            }
+            let indices: Vec<u32> = (0..32 * 64u32)
+                .flat_map(|q| {
+                    let a = q / 64 * 65 + q % 64;
+                    [a, a + 1, a + 65, a + 1, a + 66, a + 65]
+                })
+                .collect();
+            let up = |p: *const u8, n: usize| {
+                let b = make(D3D12_HEAP_TYPE_UPLOAD, n as u64, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
+                let mut at = std::ptr::null_mut();
+                b.Map(0, None, Some(&mut at)).unwrap();
+                std::ptr::copy_nonoverlapping(p, at.cast(), n);
+                b
+            };
+            let (vn, inn) = (vertices.len() * 12, indices.len() * 4);
+            let (vb, ib) = (up(vertices.as_ptr().cast(), vn), up(indices.as_ptr().cast(), inn));
+            let (vc, ic) = (card(vn as u64, D3D12_RESOURCE_STATE_COMMON), card(inn as u64, D3D12_RESOURCE_STATE_COMMON));
+            let mut heap: Option<ID3D12QueryHeap> = None;
+            device
+                .CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut heap)
+                .unwrap();
+            let heap = heap.unwrap();
+            let read = make(D3D12_HEAP_TYPE_READBACK, 4096, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
+            let mut data = std::ptr::null_mut();
+            read.Map(0, None, Some(&mut data)).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let turn = std::cell::Cell::new(0u64);
+            let run = |record: &mut dyn FnMut(&ID3D12GraphicsCommandList4)| {
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList4 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                record(&list);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                turn.set(turn.get() + 1);
+                queue.Signal(&fence, turn.get()).unwrap();
+                fence.SetEventOnCompletion(turn.get(), windows::Win32::Foundation::HANDLE::default()).unwrap();
+                device.GetDeviceRemovedReason().unwrap();
+            };
+            run(&mut |l| {
+                l.CopyBufferRegion(&vc, 0, &vb, 0, vn as u64);
+                l.CopyBufferRegion(&ic, 0, &ib, 0, inn as u64);
+            });
+            const LOAD: u64 = 64 << 20;
+            let load = (card(LOAD, D3D12_RESOURCE_STATE_COPY_SOURCE), card(LOAD, D3D12_RESOURCE_STATE_COPY_DEST));
+            const AS: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+            let (trace, build, little) = (
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY.0 as u32,
+            );
+            const UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+            let geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC> = (0..MOST)
+                .map(|m| D3D12_RAYTRACING_GEOMETRY_DESC {
+                    Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                    Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+                    Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                        Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                            Transform3x4: 0,
+                            IndexFormat: DXGI_FORMAT_R32_UINT,
+                            VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                            IndexCount: 4096 * 3,
+                            VertexCount: VERTICES,
+                            IndexBuffer: ic.GetGPUVirtualAddress(),
+                            VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                                StartAddress: vc.GetGPUVirtualAddress() + u64::from(m * VERTICES) * 12,
+                                StrideInBytes: 12,
+                            },
+                        },
+                    },
+                })
+                .collect();
+            let size = |inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS| {
+                let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+                device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info);
+                (
+                    info.ResultDataMaxSizeInBytes.next_multiple_of(256),
+                    info.ScratchDataSizeInBytes.max(info.UpdateScratchDataSizeInBytes).next_multiple_of(256),
+                )
+            };
+            // The clock up first (as in the test above), then `work` timed, in ms.
+            let timed = |work: &mut dyn FnMut(&ID3D12GraphicsCommandList4)| {
+                run(&mut |l| {
+                    for _ in 0..8 {
+                        l.CopyBufferRegion(&load.1, 0, &load.0, 0, LOAD);
+                        l.ResourceBarrier(&[uav_barrier(), transition(&load.1, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                        l.ResourceBarrier(&[transition(&load.1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    }
+                    l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                    work(l);
+                    l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                    l.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &read, 0);
+                });
+                let t = (data as *const [u64; 2]).read_volatile();
+                (t[1] - t[0]) as f64 * 1e3 / frequency
+            };
+            let put = |l: &ID3D12GraphicsCommandList4, inputs, dest: u64, source: u64, scratch: u64| {
+                l.BuildRaytracingAccelerationStructure(
+                    &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                        DestAccelerationStructureData: dest,
+                        Inputs: inputs,
+                        SourceAccelerationStructureData: source,
+                        ScratchAccelerationStructureData: scratch,
+                    },
+                    None,
+                )
+            };
+            let flags = trace | ALLOW_UPDATE;
+            let (r, s) = size(&host_inputs(false, flags, 1, &geometries[..1], 0));
+            let (blas, scratch) = (card(r * u64::from(MOST), AS), card(s * u64::from(MOST), D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            let (blas, scratch) = (blas.GetGPUVirtualAddress(), scratch.GetGPUVirtualAddress());
+            run(&mut |l| {
+                for (m, g) in geometries.iter().enumerate() {
+                    put(l, host_inputs(false, flags, 1, std::slice::from_ref(g), 0), blas + r * m as u64, 0, scratch + s * m as u64);
+                }
+                l.ResourceBarrier(&[uav_barrier()]);
+            });
+            for groups in [1usize, 2, 3, 24] {
+                let mut t: Vec<f64> = (0..15)
+                    .map(|_| {
+                        timed(&mut |l| {
+                            for (m, g) in geometries[..24].iter().enumerate() {
+                                if m > 0 && m % (24usize.div_ceil(groups)) == 0 {
+                                    l.ResourceBarrier(&[uav_barrier()]);
+                                }
+                                let at = blas + r * m as u64;
+                                put(l, host_inputs(false, flags | UPDATE, 1, std::slice::from_ref(g), 0), at, at, scratch + s * m as u64);
+                            }
+                            l.ResourceBarrier(&[uav_barrier()]);
+                        })
+                    })
+                    .collect();
+                t.sort_by(f64::total_cmp);
+                println!("24 updates of 4,096 triangles in {groups:2} groups: {:.3} ms (least {:.3})", t[7], t[0]);
+            }
+            for count in [200u32, 1000, 5000] {
+                let instances: Vec<D3D12_RAYTRACING_INSTANCE_DESC> = (0..count)
+                    .map(|n| {
+                        let mut transform = [0f32; 12];
+                        (transform[0], transform[5], transform[10]) = (1.0, 1.0, 1.0);
+                        (transform[3], transform[11]) = ((n % 71) as f32 * 40.0, (n / 71) as f32 * 30.0);
+                        D3D12_RAYTRACING_INSTANCE_DESC {
+                            Transform: transform,
+                            _bitfield1: 0xFF00_0000,
+                            _bitfield2: 0,
+                            AccelerationStructure: blas + r * u64::from(n % MOST),
+                        }
+                    })
+                    .collect();
+                let n = size_of_val(&instances[..]);
+                let (from, placed) = (up(instances.as_ptr().cast(), n), card(n as u64, D3D12_RESOURCE_STATE_COMMON));
+                run(&mut |l| l.CopyBufferRegion(&placed, 0, &from, 0, n as u64));
+                for (name, flags) in [
+                    ("nothing asked", 0),
+                    ("fast trace", trace),
+                    ("fast trace, little memory", trace | little),
+                    ("little memory", little),
+                    ("fast build", build),
+                    ("fast build, little memory", build | little),
+                ] {
+                    let inputs = || host_inputs(true, flags, count, &[], placed.GetGPUVirtualAddress());
+                    let (r, s) = size(&inputs());
+                    let (tlas, scratch) = (card(5 * r, AS), card(5 * s, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                    let mut of = |tops: u64, apart: bool| {
+                        let mut t: Vec<f64> = (0..11)
+                            .map(|_| {
+                                timed(&mut |l| {
+                                    for k in 0..tops {
+                                        put(l, inputs(), tlas.GetGPUVirtualAddress() + r * k, 0, scratch.GetGPUVirtualAddress() + s * k);
+                                        if apart {
+                                            l.ResourceBarrier(&[uav_barrier()]);
+                                        }
+                                    }
+                                    l.ResourceBarrier(&[uav_barrier()]);
+                                })
+                            })
+                            .collect();
+                        t.sort_by(f64::total_cmp);
+                        t[5]
+                    };
+                    println!(
+                        "top level of {count:4}, {name:26}: one {:.3} ms, five together {:.3}, five one by one {:.3}; {:.0} KB",
+                        of(1, false),
+                        of(5, false),
+                        of(5, true),
+                        r as f64 / 1024.0
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore = "a measurement on the card"]
     fn sizes_asked_with_the_builds_or_behind_them() {
@@ -7990,4 +8342,187 @@ pub(crate) fn first_use_for_test(time: &dyn Fn(&str, &dyn Fn() -> bool)) {
     time("ray tracing: packed indices", &|| pass(device, "packed indices", DECODE, &DECODE_ROOT).is_some());
     time("ray tracing: quantised positions", &|| pass(device, "quantised positions", POSITIONS, &DECODE_ROOT).is_some());
     time("ray tracing: the positions' pool and its passes", &|| make_copies(device, pool_bytes()).is_some());
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    /// Triangles of `indices` over `vertices` vertices at made-up addresses.
+    fn geometry(vb: u64, stride: u64, vertices: u32, ib: u64, indices: u32, format: DXGI_FORMAT) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+        D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: 0,
+                    IndexFormat: format,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: indices,
+                    VertexCount: vertices,
+                    IndexBuffer: ib,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: vb, StrideInBytes: stride },
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn a_copy_takes_the_smaller_form_and_never_more_than_before() {
+        let at = |v, i, f| layout(&geometry(4096, 12, v, 8192, i, f), 100);
+        // A closed mesh: 1,000 triangles over 500 vertices, 12,000 bytes for 36,000.
+        assert_eq!(at(500, 3000, DXGI_FORMAT_R16_UINT), (Layout { start: 100, shared: true }, 100 + 6000 + 6000));
+        // An odd number of triangles ends its indices on 4 bytes.
+        assert_eq!(at(3, 3, DXGI_FORMAT_R16_UINT), (Layout { start: 100, shared: false }, 136));
+        assert_eq!(at(4, 9, DXGI_FORMAT_R32_UINT), (Layout { start: 100, shared: true }, 100 + 20 + 48));
+        // No indices, a vertex buffer larger than the triangles are worth, more vertices than 16 bits name.
+        assert_eq!(at(3000, 3000, DXGI_FORMAT_UNKNOWN).1, 100 + 36_000);
+        assert_eq!(at(60_000, 3000, DXGI_FORMAT_R16_UINT), (Layout { start: 100, shared: false }, 100 + 36_000));
+        assert!(!at(65_537, 1_200_000, DXGI_FORMAT_R32_UINT).0.shared);
+        assert!(at(65_536, 1_200_000, DXGI_FORMAT_R32_UINT).0.shared);
+        let list = [geometry(4096, 12, 500, 8192, 3000, DXGI_FORMAT_R16_UINT), geometry(4096, 12, 9, 0, 9, DXGI_FORMAT_UNKNOWN)];
+        assert_eq!(copy_len(&list), (24 + 12_000 + 108, 1003));
+    }
+
+    /// The function the replacements read a triangle by, the same in all of them.
+    fn reader() -> &'static str {
+        let sources = [
+            include_str!("../../../shaders/replace/08e50a381bf0a55d.compute.hlsl"),
+            include_str!("../../../shaders/replace/0fa0a1fcb90a8d21.compute.hlsl"),
+            include_str!("../../../shaders/replace/381ef16494cc782d.compute.hlsl"),
+            include_str!("../../../shaders/replace/41d9434155880e8a.compute.hlsl"),
+            include_str!("../../../shaders/replace/6d7fe7745ab9c6d8.compute.hlsl"),
+            include_str!("../../../shaders/replace/8e5d070d8d4793ea.compute.hlsl"),
+        ];
+        let cut = |s: &'static str| {
+            assert!(s.contains("rt_pool : register(u255, space1)"));
+            let from = &s[s.find("uint3 rt_triangle(").unwrap()..];
+            &from[..from.find("\n}").unwrap() + 2]
+        };
+        let lines = |s: &'static str| s.lines().map(str::trim_end).collect::<Vec<_>>();
+        assert!(sources.iter().all(|s| lines(cut(s)) == lines(cut(sources[0]))));
+        cut(sources[0])
+    }
+
+    /// Meshes of every kind, written by the pass and read by the replacements' function: the floats of each
+    /// corner are the vertices' own, to the bit.
+    #[test]
+    #[ignore = "needs a card"]
+    fn what_is_read_is_what_was_written_to_the_bit() {
+        const POOL: u64 = 32 << 20;
+        let host = host().expect("a device");
+        let copies = make_copies(&host.device, POOL).unwrap();
+        let mut seed = 7u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 7
+        };
+        let (input, data) = host.shared_buffer(crate::hostmem::Pool::Upload, 16 << 20).unwrap();
+        // SAFETY: the mapping of that many bytes.
+        let data = unsafe { std::slice::from_raw_parts_mut(data, 16 << 20) };
+        // SAFETY: a live buffer.
+        let gpu = unsafe { input.GetGPUVirtualAddress() };
+        let mut used = 0usize;
+        let mut put = |bytes: &[u8]| {
+            let at = used;
+            data[at..at + bytes.len()].copy_from_slice(bytes);
+            used = (at + bytes.len()).next_multiple_of(4);
+            gpu + at as u64
+        };
+        let (mut list, mut want) = (Vec::new(), Vec::new());
+        // (vertices, triangles, bytes an index, stride)
+        for (vertices, triangles, wide, stride) in
+            [(1u32, 1u32, 2u32, 12u64), (4, 3, 2, 16), (500, 999, 2, 12), (777, 1000, 4, 20), (40_000, 64_001, 4, 12), (65_536, 90_000, 2, 12), (70_000, 80_000, 4, 12), (300, 100, 0, 12), (5000, 10, 2, 24)]
+        {
+            let floats: Vec<[f32; 3]> = (0..vertices).map(|_| std::array::from_fn(|_| (random() as f32 - 1.6e7) * 1.234e-3)).collect();
+            let bytes: Vec<u8> = floats
+                .iter()
+                .flat_map(|v| {
+                    let mut b: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+                    b.resize(stride as usize, 0xAB);
+                    b
+                })
+                .collect();
+            let vb = put(&bytes);
+            // (One in fifty points past the vertices: it reads the last.)
+            let indices: Vec<u32> = (0..triangles * 3)
+                .map(|n| if wide == 0 { n } else if n % 50 == 49 && vertices < 60_000 { vertices + 3 } else { random() % vertices })
+                .collect();
+            let ib = match wide {
+                2 => put(&indices.iter().flat_map(|&i| (i as u16).to_le_bytes()).collect::<Vec<_>>()),
+                4 => put(&indices.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>()),
+                _ => 0,
+            };
+            let format = [DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT][wide as usize / 2];
+            list.push(geometry(vb, stride, vertices, ib, if wide == 0 { 0 } else { triangles * 3 }, format));
+            want.push(indices.iter().map(|&i| floats[i.min(vertices - 1) as usize]).collect::<Vec<_>>());
+        }
+        // One moved by a transform: the pass's arithmetic, checked against its other form below.
+        let moved: [f32; 12] = [0.6, -0.8, 0.0, 12.5, 0.8, 0.6, 0.0, -7.25, 0.0, 0.0, 1.1, 0.375];
+        let mut turned = list[3];
+        turned.Anonymous.Triangles.Transform3x4 = put(&moved.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<_>>());
+        list.push(turned);
+        let forms: Vec<bool> = list.iter().map(|g| layout(g, 0).0.shared).collect();
+        assert_eq!(forms, [true, true, true, true, true, true, false, false, false, true]);
+        let (len, triangles) = copy_len(&list);
+        let range = allocate(len, triangles, false).unwrap();
+        let program = format!(
+            "cbuffer C : register(b0) {{ uint copy; uint geometry; uint triangles; uint out_at; }};\n\
+             RWByteAddressBuffer rt_pool : register(u0);\nRWByteAddressBuffer outb : register(u1);\n\
+             static const uint RT_NONE = 4294967295u;\n{}\n[numthreads(64, 1, 1)]\n\
+             void main(uint3 id : SV_DispatchThreadID) {{\n    if (id.x > triangles) return;\n\
+             uint3 at = rt_triangle(copy, geometry, id.x);\n\
+             if (id.x == triangles) {{ outb.Store3(out_at + 36u * id.x, at); return; }}\n\
+             outb.Store3(out_at + 36u * id.x, rt_pool.Load3(at.x));\n\
+             outb.Store3(out_at + 36u * id.x + 12u, rt_pool.Load3(at.y));\n\
+             outb.Store3(out_at + 36u * id.x + 24u, rt_pool.Load3(at.z));\n}}\n",
+            reader()
+        );
+        let shape = RootShape { constants: 4, srvs: 0, uavs: 2 };
+        let read = pass(&host.device, "the replacements' reader", &program, &shape).unwrap();
+        let total: u64 = list.iter().map(|g| 36 * (u64::from(triangles_of(g)) + 1)).sum();
+        let (out, back) = host.shared_buffer(crate::hostmem::Pool::ReadBack, total).unwrap();
+        let l = host.new_list().unwrap();
+        copies.triangles.bind(&l);
+        assert_eq!(u64::from(write_copy(&copies, &l, &list, range.at)), triangles);
+        // SAFETY: an open list of ours; every buffer named lives past the wait below.
+        unsafe {
+            l.list.ResourceBarrier(&[uav_barrier_for(&copies._pool)]);
+            read.bind(&l);
+            l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
+            l.list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+            let mut at = 0u32;
+            for (g, d) in list.iter().enumerate() {
+                let constants = [range.at as u32, g as u32, triangles_of(d), at];
+                l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                l.list.Dispatch((triangles_of(d) + 1).div_ceil(64), 1, 1);
+                at += 36 * (triangles_of(d) + 1);
+            }
+        }
+        l.close();
+        crate::sparse::send(host);
+        host.execute(&[&l]);
+        // SAFETY: mapped memory of that length the card is done with (`execute` waits).
+        let back = unsafe { std::slice::from_raw_parts(back.cast::<u32>(), total as usize / 4) };
+        let mut at = 0;
+        for (g, corners) in want.iter().enumerate() {
+            for (n, v) in corners.iter().enumerate() {
+                assert_eq!(back[at..at + 3], v.map(f32::to_bits), "geometry {g} corner {n}");
+                at += 3;
+            }
+            assert_eq!(back[at..at + 9][..3], [u32::MAX; 3], "a triangle past the last of geometry {g}");
+            at += 9;
+        }
+        // The turned one: within a rounding of the same sum here.
+        for (n, v) in want[3].iter().enumerate() {
+            for axis in 0..3 {
+                let r = &moved[4 * axis..4 * axis + 4];
+                let sum = f64::from(r[0]) * f64::from(v[0]) + f64::from(r[1]) * f64::from(v[1]) + f64::from(r[2]) * f64::from(v[2]) + f64::from(r[3]);
+                let got = f64::from(f32::from_bits(back[at + 3 * n + axis]));
+                assert!((got - sum).abs() < 0.01, "corner {n} axis {axis}: {got} for {sum}");
+            }
+        }
+        let before = 4 * (list.len() as u64 + 2) + 36 * triangles;
+        println!("{triangles} triangles: {} KB for {} KB before", len >> 10, before >> 10);
+    }
 }

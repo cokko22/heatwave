@@ -177,16 +177,23 @@ pub fn install(
 }
 
 /// The pool budget to lower the title's to: the launch's own where it asked
-/// for one, else — on a card whose dedicated memory is under 10 GiB — a
-/// third of the smaller of that and the process's current card budget,
-/// else none (the title's stands). The classification is by the adapter's
-/// physical memory, not the process budget (which moves with other
-/// processes and `--card-budget`): a large card under pressure is not a
-/// small card. The title's budgets are sized for a console's memory and
-/// it asks the system nothing, so on an 8 GB card the unasked-for budget
-/// streams past what the card can hold beside the title's other memory
-/// and the layer's own heaps; a third leaves that memory its room while
-/// staying near the 2500 MB the setup guide recommends there.
+/// for one, else, on a card whose dedicated memory is under 10 GiB, three
+/// eighths of that memory (3054 MB of an 8 GB card), at most half of the
+/// process's card budget; else none (the title's stands). The
+/// classification is by the adapter's physical memory, not the process
+/// budget (which moves with other processes and `--card-budget`): a large
+/// card under pressure is not a small card.
+///
+/// It is where [`room_loan`] starts from and goes back to, not a cap: the
+/// pool gets more while the card has room. A Series X's own 6236 MB stood
+/// unlowered on the 8 GB card (2026-12-25, PS5 Pro settings): 3400 MB in
+/// use at rest with the card full, and as the camera cut to another view
+/// 5346 MB in ten seconds, the card 1.3 GB past its budget and frames of
+/// 60 to 239 ms for 33. At 4073 MB the card stayed under its budget, but within some 100 MB of
+/// it, and the heavy end of the same route still took 41 to 48 ms a frame; at
+/// 3000, with some 300 to 500 MB left free for most of it, 30 to 35, none refused
+/// ([`room_loan`] gave the pool up to 3480). (At 3394 a drive had 15,000
+/// refused a frame: 82,000 pipelines were being loaded beside it.)
 /// [`lower_budget`] still only ever lowers.
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
@@ -195,13 +202,14 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    (physical / 8 * 3).min(process_budget / 2) & !0xFFFF
 }
 
 /// Whether an unasked launch gets [`auto_stream_budget`]'s budget:
-/// `LARP_AUTO_STREAM_BUDGET=1` (off unless set).
+/// on by default, `LARP_AUTO_STREAM_BUDGET=0` leaves the title's own. (Not without
+/// [`room_loan`]: a small budget that never rises refuses the title for good.)
 fn auto_budget_on() -> bool {
-    std::env::var("LARP_AUTO_STREAM_BUDGET").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    room_loan_on() && !std::env::var("LARP_AUTO_STREAM_BUDGET").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
 }
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
@@ -223,8 +231,8 @@ fn budget_from(from: u8) -> &'static str {
 /// The budget the launch asked for (`larp run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
 /// ratio. Where the launch asked for none and the adapter's dedicated
-/// memory is under 10 GiB, a third of the smaller of that and the
-/// process's card budget is asked for instead ([`auto_stream_budget`]).
+/// memory is under 10 GiB, a part of that memory is asked for instead
+/// ([`auto_stream_budget`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -245,11 +253,9 @@ fn budget_from(from: u8) -> &'static str {
 /// the title's leaves the title's.
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
-    // The automatic third is opt-in here (`LARP_AUTO_STREAM_BUDGET=1`): on
-    // an RX 6650 XT 8 GB it took the Series X budget from 6236 to 2459 MB
-    // and the title was refused ~1 million hand-outs a second, textures and
-    // models staying at their low levels (2026-12-07). Unasked, the title's
-    // own budget stands; `stream_budget` in options.ini still lowers it.
+    // (A third of the memory, and nothing lent on top, was tried first: on an RX 6650 XT 8 GB
+    // it took the Series X budget from 6236 to 2459 MB and the title was refused ~1 million
+    // hand-outs a second, textures and models staying at their low levels, 2026-12-07.)
     if asked == 0 && !auto_budget_on() {
         return;
     }
@@ -384,8 +390,9 @@ fn refresh_pause_budget(t: &Locked, paused: bool) {
     }
     let current = t.budget();
     // (While paused the room's part stands: the menu's loan is on top of it.)
-    let base = base + if paused { ROOM_LOAN.load(Relaxed) } else { room_loan(native - base, slack) };
-    let next = next_pause_budget(current, base, native, pause_loan_bytes(), paused);
+    let base = base + if paused { ROOM_LOAN.load(Relaxed) } else { room_loan(native - base, slack, t.used()) };
+    let lent = if paused { pause_loan(current.saturating_sub(base), card_room(), pause_loan_bytes()) } else { 0 };
+    let next = held(next_pause_budget(current, base, native, lent, paused), current, t.used());
     if current != next {
         t.set_budget(next);
     }
@@ -458,19 +465,27 @@ const ROOM_EVERY_US: u64 = 250_000;
 const ROOM_UP: u64 = 4 << 20;
 /// A look gives a part of the free room, this one, up to [`ROOM_UP_MOST`]: half a gigabyte in some
 /// two seconds. At 4 MB a look the pool took 90 s from 3000 to 3392 MB as the world came in, with
-/// 900,000 loads refused in the first minute and textures broken for as long (2026-12-22).
-const ROOM_PART: u64 = 8;
-const ROOM_UP_MOST: u64 = 64 << 20;
+/// 900,000 loads refused in the first minute and textures broken for as long (2026-12-22). An eighth, 64 MB
+/// at the most, still refused 39,500 a frame for eight seconds as he came into the world, with 600 MB
+/// of the card's free (2026-12-26). Half at once does not overshoot: what was given and is not filled
+/// yet counts as used ([`with_promised`]).
+const ROOM_PART: u64 = 2;
+const ROOM_UP_MOST: u64 = 192 << 20;
 const ROOM_DOWN: u64 = 16 << 20;
 /// The card's use this far under the layer's target gives; this far over it takes.
-const ROOM_FREE: u64 = 96 << 20;
+///
+/// 96 and 160 MB until 2026-12-26: on an 8 GB card with the PS5 Pro settings the pool went to 3850 MB, ray
+/// tracing and the title's targets grew after it, and the card stood 100 to 180 MB under its budget for half a
+/// minute at a time: 32.4 ms a frame there for 29.4 with over 400 MB free. Then the pool, full, lost 430 MB
+/// again, with up to 12,000 loads refused a frame.
+const ROOM_FREE: u64 = 224 << 20;
 ///
 /// 32 MB until 2026-12-23: with the card 43 MB over, and 336 under what Windows gives, the pool lost
 /// 144 MB; full, it refused the title 2 million loads in a minute, the title let 750 MB go, and as
 /// the room came back all of it streamed in again at 21 to 25 frames a second.
-const ROOM_OVER: u64 = 160 << 20;
+const ROOM_OVER: u64 = 96 << 20;
 /// This far over, a look takes four times as much.
-const ROOM_FAR_OVER: u64 = 320 << 20;
+const ROOM_FAR_OVER: u64 = 240 << 20;
 
 /// What the card holds in the world beside the pool, and some more: 6168 to 6265 MB in all with the
 /// pool at 3977 (2026-12-23, a drive of the 40th build).
@@ -481,6 +496,12 @@ const ROOM_FIRST: u64 = 512 << 20;
 
 /// More is lent only while the pool has less than this free.
 const ROOM_SLACK: u64 = 256 << 20;
+
+/// The card's use with what the pool was given and does not hold yet, `promised`: as far as the target, past
+/// which only what is really used says that something must be taken back.
+fn with_promised(used: u64, promised: u64, target: u64) -> u64 {
+    used.max((used + promised).min(target))
+}
 
 /// The loan after a look: `slack` is what the pool has free, `most` is what the title's own budget is above the launch's.
 fn next_room_loan(base: u64, loan: u64, most: u64, used: u64, target: u64, slack: u64) -> u64 {
@@ -531,7 +552,7 @@ fn room_loan_on() -> bool {
 /// budget whole would take 1 GB. The categories go with it, in the pool's ratio.
 ///
 /// Called under the title's lock.
-fn room_loan(most: u64, slack: u64) -> u64 {
+fn room_loan(most: u64, slack: u64, held_now: u64) -> u64 {
     static LOOKED: AtomicU64 = AtomicU64::new(0);
     static SAID: AtomicU64 = AtomicU64::new(0);
     let loan = ROOM_LOAN.load(Relaxed);
@@ -543,7 +564,11 @@ fn room_loan(most: u64, slack: u64) -> u64 {
     let Some(f) = crate::cardmem::figures().filter(|f| f.budget != 0) else {
         return loan;
     };
-    let next = next_room_loan(ASKED.load(Relaxed), loan, most, crate::cardmem::streaming_use(f), f.target(), slack);
+    let asked = ASKED.load(Relaxed);
+    let promised = (asked + loan).saturating_sub(held_now);
+    let used = with_promised(crate::cardmem::streaming_use(f), promised, f.target());
+    let next = next_room_loan(asked, loan, most, used, f.target(), slack);
+    let next = held(asked + next, asked + loan, held_now) - asked;
     if next == loan {
         return loan;
     }
@@ -572,6 +597,29 @@ fn room_loan(most: u64, slack: u64) -> u64 {
         );
     }
     next
+}
+
+/// The budget goes down no further at once than this below what the pool holds.
+const HOLD: u64 = 64 << 20;
+
+/// `next`, a budget after `current`, for a pool that holds `used`: a cut follows the title as it lets
+/// memory go. Every load is refused while the pool is over its budget: cut by 1,100 MB in two seconds
+/// after a night's sleep in the game, 850 of them more than the title had let go, it refused 22,000 loads
+/// a frame for half a minute, and the road he stood on kept its coarsest textures (2026-12-26).
+fn held(next: u64, current: u64, used: u64) -> u64 {
+    next.max(current.min(used.saturating_sub(HOLD)))
+}
+
+/// What the card has free under the layer's target, below 0 past it; none where the system does not say.
+fn card_room() -> Option<i64> {
+    let f = crate::cardmem::figures().filter(|f| f.budget != 0)?;
+    Some(f.target() as i64 - crate::cardmem::streaming_use(f) as i64)
+}
+
+/// What a pause lends: at most `most`, of which the title has `lent` already, and no more than the card has
+/// `room` for. Lent whatever the card held, it stood 430 MB past the target as the pause ended.
+fn pause_loan(lent: u64, room: Option<i64>, most: u64) -> u64 {
+    room.map_or(most, |room| most.min(lent.saturating_add_signed(room)))
 }
 
 fn next_pause_budget(current: u64, base: u64, native: u64, loan: u64, paused: bool) -> u64 {
@@ -1929,13 +1977,12 @@ mod tests {
             auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30),
             2000 * MIB
         );
-        // No ask: a third of the smaller of process budget and the adapter's
-        // physical memory, gated on the physical size being under 10 GiB.
-        assert_eq!(
-            auto_stream_budget(0, 8 << 30, 8 << 30),
-            ((8 << 30) / 3) & !0xFFFF
-        );
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
+        // No ask: three eighths of the adapter's physical memory, gated on that being under 10 GiB.
+        // The RX 6650 XT's figures.
+        assert_eq!(auto_stream_budget(0, 7378 * MIB, 8146 * MIB) / MIB, 3054);
+        assert_eq!(auto_stream_budget(0, 6855 * MIB, 8146 * MIB) / MIB, 3054);
+        // Little left by other programs: half of what is.
+        assert_eq!(auto_stream_budget(0, 4000 * MIB, 8 << 30) / MIB, 2000);
         // A larger adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
@@ -1982,14 +2029,19 @@ mod tests {
         assert_eq!(next_room_loan(3000 * MIB, own, own, 6300 * MIB, s, 0), own);
         assert_eq!(next_room_loan(3000 * MIB, own, own, 6595 * MIB, s, 0), own - 16 * MIB);
         assert_eq!(next_room_loan(3000 * MIB, own, own, 6800 * MIB, s, 0), own - 64 * MIB);
+        // The automatic budget of a Series X on 8 GB: lent nothing on a full card, whatever the title asks.
+        let (auto, x, full) = (3054 * MIB, (6236 - 3054) * MIB, 6452 * MIB);
+        for used in [6400, 6600, 6869, 7041, 8227] {
+            assert_eq!(next_room_loan(auto, 0, x, used * MIB, full, 0), 0);
+        }
         // A card with less to give: not whole.
         assert_eq!(next_room_loan(3000 * MIB, 0, own, 1700 * MIB, 6300 * MIB, 0), 0);
         let (most, target) = (977 * MIB, 6550 * MIB);
         // Room: up in steps, never past the title's own budget.
-        assert_eq!(next_room_loan(BASE, 0, most, target - 97 * MIB, target, 0), 4 * MIB);
+        assert_eq!(next_room_loan(BASE, 0, most, target - 225 * MIB, target, 0), 4 * MIB);
         // Much room is given at once, by the free part; never more than a look's most.
-        assert_eq!(next_room_loan(BASE, 0, most, target - (96 + 240) * MIB, target, 0), 30 * MIB);
-        assert_eq!(next_room_loan(BASE, 0, most, target - 1500 * MIB, target, 0), 64 * MIB);
+        assert_eq!(next_room_loan(BASE, 0, most, target - (224 + 240) * MIB, target, 0), 120 * MIB);
+        assert_eq!(next_room_loan(BASE, 0, most, target - 1500 * MIB, target, 0), 192 * MIB);
         assert_eq!(next_room_loan(BASE, most - MIB, most, 5000 * MIB, target, 0), most);
         // A pool with room of its own is lent none.
         assert_eq!(next_room_loan(BASE, 8 * MIB, most, 6300 * MIB, target, 300 * MIB), 8 * MIB);
@@ -1998,19 +2050,59 @@ mod tests {
         assert_eq!(next_room_loan(BASE, 200 * MIB, most, 2000 * MIB, target, 0), 184 * MIB);
         // The world come in and the pool full: a first part, no more, and nothing taken; a pool with room
         // of its own gives back as in the menu.
-        assert_eq!(next_room_loan(BASE, 0, most, 4700 * MIB, target, 0), 64 * MIB);
+        assert_eq!(next_room_loan(BASE, 0, most, 4700 * MIB, target, 0), 192 * MIB);
         assert_eq!(next_room_loan(BASE, 480 * MIB, most, 4700 * MIB, target, 0), 512 * MIB);
         assert_eq!(next_room_loan(BASE, 600 * MIB, most, 4700 * MIB, target, 0), 600 * MIB);
         assert_eq!(next_room_loan(4200 * MIB, 200 * MIB, 100 * MIB, 4700 * MIB, target, 0), 200 * MIB);
         assert_eq!(next_room_loan(BASE, 200 * MIB, most, 4700 * MIB, target, 300 * MIB), 184 * MIB);
         // Near the target it stands, both ways.
-        for used in [6460, 6550, 6600, 6700] {
+        for used in [6340, 6460, 6550, 6640] {
             assert_eq!(next_room_loan(BASE, 200 * MIB, most, used * MIB, target, 0), 200 * MIB);
         }
         // Past it: down, to the launch's budget at the least.
         assert_eq!(next_room_loan(BASE, 200 * MIB, most, 6720 * MIB, target, 0), 184 * MIB);
         assert_eq!(next_room_loan(BASE, 200 * MIB, most, 6900 * MIB, target, 0), 136 * MIB);
         assert_eq!(next_room_loan(BASE, 20 * MIB, most, 7000 * MIB, target, 0), 0);
+    }
+
+    #[test]
+    fn room_is_given_fast_and_never_twice() {
+        const MIB: u64 = 1 << 20;
+        // The world comes in (2026-12-26 07:16:30): 3000 MB full, the card at 5741 of 6679, and nothing
+        // given shows in its use before the third look after.
+        let (asked, most, target, begin) = (3000 * MIB, 3236 * MIB, 6679 * MIB, 5741 * MIB);
+        let (mut loan, mut given) = (0, vec![0; 3]);
+        for look in 0..40 {
+            let filled = given[look];
+            let used = with_promised(begin + filled, loan - filled, target);
+            loan = next_room_loan(asked, loan, most, used, target, 0);
+            given.push(loan);
+            assert!(begin + loan + ROOM_FREE <= target + ROOM_UP, "look {look}: {} MB", loan / MIB);
+            if look == 7 {
+                assert!(loan > 650 * MIB, "two seconds: {} MB", loan / MIB);
+            }
+        }
+        // Past the target only the real use counts.
+        assert_eq!(with_promised(6800 * MIB, 500 * MIB, target), 6800 * MIB);
+    }
+
+    #[test]
+    fn a_budget_is_cut_as_the_title_lets_go_and_a_pause_lends_what_the_card_has() {
+        const MIB: u64 = 1 << 20;
+        // The night of 2026-12-26: 3665 MB asked for, 3847 held.
+        assert_eq!(held(3601 * MIB, 3665 * MIB, 3847 * MIB), 3665 * MIB);
+        assert_eq!(held(3601 * MIB, 3665 * MIB, 3700 * MIB), 3636 * MIB);
+        assert_eq!(held(3601 * MIB, 3665 * MIB, 3500 * MIB), 3601 * MIB);
+        // A budget that rises is not held.
+        assert_eq!(held(3700 * MIB, 3665 * MIB, 4000 * MIB), 3700 * MIB);
+        let most = 384 * MIB;
+        assert_eq!(pause_loan(0, None, most), most);
+        assert_eq!(pause_loan(0, Some(1000 << 20), most), most);
+        assert_eq!(pause_loan(0, Some(100 << 20), most), 100 * MIB);
+        assert_eq!(pause_loan(0, Some(-50 << 20), most), 0);
+        // What it lent already counts: filled, the room is gone and the loan stands.
+        assert_eq!(pause_loan(100 * MIB, Some(0), most), 100 * MIB);
+        assert_eq!(pause_loan(100 * MIB, Some(-30 << 20), most), 70 * MIB);
     }
 
     #[test]

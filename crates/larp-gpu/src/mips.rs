@@ -2209,6 +2209,10 @@ const EMPTY_BYTES: [u64; 2] = [8 << 20, 4 << 20];
 const EMPTY_BUSY: usize = 128;
 const EMPTY_MOVES_BUSY: usize = 4;
 const EMPTY_BYTES_BUSY: u64 = 1 << 20;
+/// And where the frames miss the world's cap: the card has no time to spare, some seconds more do not
+/// matter.
+const EMPTY_MOVES_LATE: usize = 8;
+const EMPTY_BYTES_LATE: u64 = 2 << 20;
 /// The bytes of heaps one search queues at most (of eight heaps, those of small textures, a quarter
 /// the size of the others, were hardly emptied: 136 to 150 MB of 384 stood free in them, 2026-12-23),
 /// and the tries without room that end a heap.
@@ -2219,7 +2223,10 @@ const EMPTY_TRIES: usize = 24;
 /// card's use: the memory is the title's textures' then
 /// (`crate::cardmem::tune_detail`). What the textures of the next frames
 /// take stays free.
-const COMPACT_HOLES: u64 = 144 << 20;
+///
+/// (144 MB until 2026-12-26, with 130 to 270 MB free in them through three drives on an 8 GB card; as much
+/// as `crate::cardmem` leaves out of the streaming's use for them.)
+const COMPACT_HOLES: u64 = 96 << 20;
 
 /// Whether slot record `r` shows a texture [`try_move`] may move: its
 /// texture and that texture's heap (taken, size, identity).
@@ -2361,8 +2368,9 @@ fn compact(m: &mut Mips) {
     let over = !crate::cardmem::may_grow(0);
     // While the title streams much, only for want of memory: the moves went with 900 loads a frame,
     // on the submitting thread and a card that had no time left (2026-12-23). The holes stay till after.
-    // Nor while frames come late: the memory can wait, the frame cannot.
-    if !over && (streams_much(frame) || crate::clockkeeper::frames_late()) {
+    // Nor in a frame slower than they are now: the memory can wait, the frame cannot. (By the cap
+    // until 2026-12-25: at 60 with 35 reached that was never, and 365 of 1,360 MB stood free.)
+    if !over && (streams_much(frame) || crate::clockkeeper::frames_slow()) {
         return;
     }
     let holes = crate::texheap::bytes().is_some_and(|[heaps, taken]| heaps.saturating_sub(taken) > COMPACT_HOLES);
@@ -2406,6 +2414,8 @@ fn empty_heaps(m: &mut Mips, over: bool) {
     if let Some((heap, slots, any)) = &mut e.heap {
         let (most_moves, most_bytes) = if waiting() >= EMPTY_BUSY {
             (EMPTY_MOVES_BUSY, EMPTY_BYTES_BUSY)
+        } else if !over && crate::clockkeeper::frames_late() {
+            (EMPTY_MOVES_LATE, EMPTY_BYTES_LATE)
         } else {
             (EMPTY_MOVES[usize::from(!over)], EMPTY_BYTES[usize::from(!over)])
         };

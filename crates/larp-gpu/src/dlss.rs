@@ -894,7 +894,7 @@ fn load_core() -> Result<(usize, String), String> {
 /// A loaded proxy DLL (`dxgi.dll`, `winmm.dll` or `version.dll` beside larp:
 /// DLSS Enabler is loaded as `dxgi.dll` the usual way) that is not Windows'
 /// own and exports NGX's initialisation ([`load_core`]).
-fn proxy_core() -> Option<(usize, String)> {
+pub(crate) fn proxy_core() -> Option<(usize, String)> {
     ["dxgi.dll", "winmm.dll", "version.dll"].into_iter().find_map(proxy_named)
 }
 

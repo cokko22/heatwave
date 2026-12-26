@@ -2051,18 +2051,14 @@ const HOOKS: &[Hooks] = &[Hooks {
 /// +0xBEE) leaves the camera at the hips; the class
 /// `camFirstPersonOrFreeCam` (factory title+0x3236360) ships no metadata.
 ///
-/// Its field of view stays the title's (issue #490): the hook holds a view
+/// Its field of view is set elsewhere, at the title's camera handoff
+/// (`apps/larp` `first_person_fov.rs`; issue #490): this hook holds a view
 /// mode and reaches nothing of the camera picked. The one field of view
 /// the layer knows is the drawn frame's in [`Viewports`] (`perspective`),
 /// a copy the title has made by then: nothing is known to make a
 /// projection from it, and a value there other than the upscaler
 /// dispatch's has frame generation leave the frame out
-/// (`larp_gpu::dlssfg` `View::of`). Not found yet: where the picked camera,
-/// or its metadata, holds the field of view its frame is made from, on the
-/// camera thread; and whether on foot and at the wheel it is the same
-/// field (`larp_hle::vehicle` `seat` tells the two apart, while one of its
-/// own options is on). Written there, the record and the dispatch follow
-/// by the title's own path.
+/// (`larp_gpu::dlssfg` `View::of`).
 #[derive(Debug, Clone, Copy)]
 pub struct FirstPerson {
     /// The camera selector, on the title's camera thread: it picks the

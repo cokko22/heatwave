@@ -25,6 +25,7 @@ mod population;
 mod record;
 mod run;
 mod shader;
+mod shadow_drawing;
 mod subrender;
 mod translate;
 mod ziplogs;

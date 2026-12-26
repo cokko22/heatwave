@@ -134,6 +134,42 @@ const OWN: u64 = LARGE / 2;
 /// then waits for: `Host::copies_behind_tiles`), small against what a
 /// buffer holds.
 const CHUNK: u64 = 4 << 20;
+/// [`CHUNK`] on a card under 10 GiB: a chunk stays as long as one piece lies in it, so smaller
+/// ones leave less of the card's memory under no piece, for more mappings.
+const CHUNK_SMALL_CARD: u64 = 2 << 20;
+
+/// The chunk of this run (`LARP_GEOMETRY_STEP_KB`: a power of two from 64 to 4096, after
+/// larpcity/larp's #1139): [`CHUNK`] or [`CHUNK_SMALL_CARD`] by the card's memory.
+pub(crate) fn chunk() -> u64 {
+    static CHOSEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&chosen) = CHOSEN.get() {
+        return chosen;
+    }
+    let Some(host) = crate::host::host() else { return CHUNK };
+    *CHOSEN.get_or_init(|| {
+        let asked = std::env::var("LARP_GEOMETRY_STEP_KB").ok().and_then(|v| v.trim().parse().ok());
+        let chosen = chunk_of(asked, host.adapter_memory());
+        tracing::info!(step_kb = chosen >> 10, "streamed geometry: the card's memory is taken in steps of this size (LARP_GEOMETRY_STEP_KB)");
+        chosen
+    })
+}
+
+fn chunk_of(asked_kb: Option<u64>, card: u64) -> u64 {
+    match asked_kb {
+        Some(kb) if kb.is_power_of_two() && (64..=CHUNK >> 10).contains(&kb) => kb << 10,
+        _ if card != 0 && card < 10 << 30 => CHUNK_SMALL_CARD,
+        _ => CHUNK,
+    }
+}
+
+/// The bytes pieces take of the large buffers, for the reserved buffers' line: what
+/// `crate::sparse` holds for them beyond this lies under no piece.
+pub(crate) fn taken_bytes() -> u64 {
+    let state = state();
+    let Some(state) = state.as_ref() else { return 0 };
+    let units = |free: &BTreeMap<u32, u32>| u64::from(UNITS) - free.values().map(|&n| u64::from(n)).sum::<u64>();
+    state.buffers.values().filter_map(|b| b.free.as_ref()).map(units).sum::<u64>() * UNIT
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -420,7 +456,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                chunk(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
@@ -1609,5 +1645,23 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_small_card_takes_geometrys_memory_in_smaller_steps_unless_asked() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(chunk_of(None, 8146 * MIB), 2 * MIB);
+        assert_eq!(chunk_of(None, 12 << 30), 4 * MIB);
+        assert_eq!(chunk_of(None, 0), 4 * MIB, "a card that says nothing of its memory");
+        assert_eq!([64, 256, 1024, 4096].map(|kb| chunk_of(Some(kb), 8146 * MIB)), [64 << 10, 256 << 10, MIB, 4 * MIB]);
+        for refused in [0, 32, 96, 1000, 8192, u64::MAX] {
+            assert_eq!(chunk_of(Some(refused), 12 << 30), 4 * MIB, "{refused}");
+        }
+        assert!([64, 2048, 4096].iter().all(|&kb| LARGE.is_multiple_of(chunk_of(Some(kb), 0))));
     }
 }

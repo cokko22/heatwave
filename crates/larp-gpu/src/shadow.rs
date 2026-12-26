@@ -2175,6 +2175,16 @@ impl Shadow {
         list.refresh_asked(self, address as usize, len as usize)
     }
 
+    /// The bytes [`Shadow::refresh`] of `len` at `address` asks for: those the copy has.
+    pub(crate) fn within(&self, address: u64, len: u64) -> usize {
+        len.min(self.start + self.len - address) as usize
+    }
+
+    /// The buffer object whose bytes these are, if it is a buffer object's copy.
+    pub(crate) fn object(&self) -> Option<&Arc<crate::bufobj::Object>> {
+        self.uploaded.as_ref()
+    }
+
     /// Whether the copy's card buffer is the layer's own (memory the GPU
     /// owns, a buffer of pieces, and unlike [`Shadow::owned`] also a buffer
     /// object's copy and the fed heap): what a list needs of it is only
@@ -2329,6 +2339,13 @@ impl Shadow {
     /// Whether this is a buffer of pieces (`crate::pieces`).
     pub(crate) fn pieces_buffer(&self) -> bool {
         self.pieces
+    }
+
+    /// A copy of `[start, start + len)` in memory the processor maps, as a title's plain buffer has; `buffer` is
+    /// only named by it.
+    #[cfg(test)]
+    pub(crate) fn plain_for_test(buffer: &ID3D12Resource, data: *mut u8, start: u64, len: u64) -> Arc<Shadow> {
+        Arc::new(Shadow::new(buffer.clone(), data, 0x1000, start, len))
     }
 
     /// A copy as those of memory the GPU owns, for tests elsewhere.
@@ -4637,8 +4654,9 @@ fn direct_upload(shadow: &Shadow, why: Upload, blocks: &mut Vec<u64>) -> bool {
     // one reads it through the mapping.
     let into = unsafe { std::slice::from_raw_parts_mut(card, shadow.len as usize) };
     read_up(shadow, why, into, blocks);
-    // (Out of this core's buffers, for a submission another thread makes behind this.)
-    crate::heapdirect::written_through();
+    // (Out of this core's buffers before anything it does behind this is seen: a submission, or the lock let go
+    // that the next upload waits for. The thread itself goes on meanwhile.)
+    crate::heapdirect::sent();
     DIRECT.fetch_add(1, Ordering::Relaxed);
     true
 }

@@ -96,9 +96,10 @@ RaytracingAccelerationStructure scene0 : register(t248, space1);
 RaytracingAccelerationStructure scene1 : register(t249, space1);
 // The layer's copies of its bottom levels' triangle positions (crates/larp-gpu/src/rt.rs, Range):
 // a copy is dword 0 the geometries G, dwords 1..G each geometry's first triangle, dword G + 1 the
-// triangles, then from byte 4 (G + 2) 36 bytes a triangle: its vertices' float3 in index order,
-// in the bottom level's space. Read only.
-RWByteAddressBuffer rt_pool : register(u254, space1);
+// triangles, then a dword a geometry, where its data starts in the copy, bit 0 set where triangles
+// share vertices: three 16-bit indices a triangle (on 4 bytes in all), then the vertices' float3;
+// else 36 bytes a triangle, its vertices' float3. In the bottom level's space. Read only.
+RWByteAddressBuffer rt_pool : register(u255, space1);
 // The instance array of the top level at t248: per instance index, the pool offset of the copy of
 // its bottom level, or all ones. Read only.
 RWByteAddressBuffer rt_instances0 : register(u248, space1);
@@ -108,19 +109,28 @@ RWByteAddressBuffer rt_instances0 : register(u248, space1);
 RWByteAddressBuffer rt_counts : register(u252, space1);
 #define RT_NONE 4294967295u
 #define RT_COUNTS_AT 34000u
-// The pool address of triangle `primitive` of geometry `geometry` in the copy at `copy`, or
-// RT_NONE (no copy, or no such triangle in it).
-uint rt_triangle(uint copy, uint geometry, uint primitive)
+// The addresses in the pool of the three vertices of triangle `primitive` of geometry `geometry` in
+// the copy at `copy`, or RT_NONE each (no copy, or no such triangle in it).
+uint3 rt_triangle(uint copy, uint geometry, uint primitive)
 {
     if (copy == RT_NONE)
-        return RT_NONE;
+        return RT_NONE.xxx;
     uint geometries = rt_pool.Load(copy);
     if (geometry >= geometries)
-        return RT_NONE;
+        return RT_NONE.xxx;
     uint2 first = rt_pool.Load2(copy + 4u + 4u * geometry);
-    if (primitive >= first.y - first.x)
-        return RT_NONE;
-    return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
+    uint triangles = first.y - first.x;
+    if (primitive >= triangles)
+        return RT_NONE.xxx;
+    uint at = rt_pool.Load(copy + 4u * (geometries + 2u) + 4u * geometry);
+    uint data = copy + (at & ~3u);
+    if ((at & 1u) == 0u)
+        return data + 36u * primitive + uint3(0u, 12u, 24u);
+    uint i = 6u * primitive;
+    uint2 w = rt_pool.Load2(data + (i & ~3u));
+    uint3 corner = (primitive & 1u) == 0u ? uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu)
+                                          : uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
+    return data + ((6u * triangles + 3u) & ~3u) + 12u * corner;
 }
 // Adds the active lanes where `lanes` holds to counter `i`, once a wave.
 void rt_count(uint i, bool lanes)
@@ -799,7 +809,7 @@ void comp_main()
                                 uint rq1_index = 0u;
                                 uint rq1_geom = 0u;
                                 uint rq1_prim = 0u;
-                                uint rq1_tri = RT_NONE;
+                                uint3 rq1_tri = RT_NONE.xxx;
                                 float3x4 rq1_o2w = (float3x4)0;
                                 float2 rq1_bary = float2(0.0f, 0.0f);
                                 bool rq1_front = false;
@@ -1728,7 +1738,7 @@ void comp_main()
                                             uint _11419 = 7u & _11138;
                                             // The position reads: the committed hit's triangle in its bottom level's copy
                                             // (rq1_tri), when its instance has one.
-                                            bool _11420 = rq1_tri != RT_NONE;
+                                            bool _11420 = rq1_tri.x != RT_NONE;
                                             rt_count(0u, true);
                                             rt_count(1u, _11420);
                                             bool _11421 = !_11420;
@@ -1792,9 +1802,9 @@ void comp_main()
                                                 uint _11640 = asuint(_11637.x);
                                                 uint _11650 = min((_193 + _11640), NULL_SLOT);
                                                 uint _11655 = min((asuint(_11637.y) + (_11603 & 65535u)), 2147483584u) >> 2u;
-                                                uint _11657 = rt_pool.Load(rq1_tri + 12u);
-                                                uint _11660 = rt_pool.Load(rq1_tri + 12u + 4u);
-                                                uint _11663 = rt_pool.Load(rq1_tri + 12u + 8u);
+                                                uint _11657 = rt_pool.Load(rq1_tri.y);
+                                                uint _11660 = rt_pool.Load(rq1_tri.y + 4u);
+                                                uint _11663 = rt_pool.Load(rq1_tri.y + 8u);
                                                 float3 _11665 = asfloat(uint3(_11657, _11660, _11663));
                                                 float _11666 = _11665.x;
                                                 float _11668 = _11665.y;
@@ -1806,9 +1816,9 @@ void comp_main()
                                                 uint _11697 = asuint(_11694.x);
                                                 uint _11707 = min((_193 + _11697), NULL_SLOT);
                                                 uint _11712 = min((asuint(_11694.y) + (_11612 & 65535u)), 2147483584u) >> 2u;
-                                                uint _11714 = rt_pool.Load(rq1_tri + 0u);
-                                                uint _11717 = rt_pool.Load(rq1_tri + 0u + 4u);
-                                                uint _11720 = rt_pool.Load(rq1_tri + 0u + 8u);
+                                                uint _11714 = rt_pool.Load(rq1_tri.x);
+                                                uint _11717 = rt_pool.Load(rq1_tri.x + 4u);
+                                                uint _11720 = rt_pool.Load(rq1_tri.x + 8u);
                                                 float3 _11722 = asfloat(uint3(_11714, _11717, _11720));
                                                 float _11723 = _11722.x;
                                                 float _11725 = _11722.y;
@@ -1819,7 +1829,7 @@ void comp_main()
                                                 uint _11746 = asuint(_11743.x);
                                                 uint _11756 = min((_193 + _11746), NULL_SLOT);
                                                 uint _11761 = min((asuint(_11743.y) + (_11621 & 65535u)), 2147483584u) >> 2u;
-                                                float3 _11771 = asfloat(rt_pool.Load3(rq1_tri + 24u));
+                                                float3 _11771 = asfloat(rt_pool.Load3(rq1_tri.z));
                                                 rt_count(2u, !(dot(cross(_11665 - _11722, _11771 - _11722), cross(_11665 - _11722, _11771 - _11722)) > 0.0f));
                                                 float _11772 = _11771.x;
                                                 float _11774 = _11771.y;
@@ -2498,7 +2508,7 @@ void comp_main()
                                 uint rq2_index = 0u;
                                 uint rq2_geom = 0u;
                                 uint rq2_prim = 0u;
-                                uint rq2_tri = RT_NONE;
+                                uint3 rq2_tri = RT_NONE.xxx;
                                 float3x4 rq2_o2w = (float3x4)0;
                                 float2 rq2_bary = float2(0.0f, 0.0f);
                                 bool rq2_front = false;
@@ -3387,7 +3397,7 @@ void comp_main()
                                             uint _5815 = 7u & _5536;
                                             // The position reads: the committed hit's triangle in its bottom level's copy
                                             // (rq2_tri), when its instance has one.
-                                            bool _5816 = rq2_tri != RT_NONE;
+                                            bool _5816 = rq2_tri.x != RT_NONE;
                                             rt_count(3u, true);
                                             rt_count(4u, _5816);
                                             bool _5817 = !_5816;
@@ -3451,9 +3461,9 @@ void comp_main()
                                                 uint _6041 = asuint(_6038.x);
                                                 uint _6051 = min((_193 + _6041), NULL_SLOT);
                                                 uint _6056 = min((asuint(_6038.y) + (_6004 & 65535u)), 2147483584u) >> 2u;
-                                                uint _6058 = rt_pool.Load(rq2_tri + 12u);
-                                                uint _6061 = rt_pool.Load(rq2_tri + 12u + 4u);
-                                                uint _6064 = rt_pool.Load(rq2_tri + 12u + 8u);
+                                                uint _6058 = rt_pool.Load(rq2_tri.y);
+                                                uint _6061 = rt_pool.Load(rq2_tri.y + 4u);
+                                                uint _6064 = rt_pool.Load(rq2_tri.y + 8u);
                                                 float3 _6066 = asfloat(uint3(_6058, _6061, _6064));
                                                 float _6067 = _6066.x;
                                                 float _6069 = _6066.y;
@@ -3465,9 +3475,9 @@ void comp_main()
                                                 uint _6098 = asuint(_6095.x);
                                                 uint _6108 = min((_193 + _6098), NULL_SLOT);
                                                 uint _6113 = min((asuint(_6095.y) + (_6013 & 65535u)), 2147483584u) >> 2u;
-                                                uint _6115 = rt_pool.Load(rq2_tri + 0u);
-                                                uint _6118 = rt_pool.Load(rq2_tri + 0u + 4u);
-                                                uint _6121 = rt_pool.Load(rq2_tri + 0u + 8u);
+                                                uint _6115 = rt_pool.Load(rq2_tri.x);
+                                                uint _6118 = rt_pool.Load(rq2_tri.x + 4u);
+                                                uint _6121 = rt_pool.Load(rq2_tri.x + 8u);
                                                 float3 _6123 = asfloat(uint3(_6115, _6118, _6121));
                                                 float _6124 = _6123.x;
                                                 float _6126 = _6123.y;
@@ -3478,7 +3488,7 @@ void comp_main()
                                                 uint _6147 = asuint(_6144.x);
                                                 uint _6157 = min((_193 + _6147), NULL_SLOT);
                                                 uint _6162 = min((asuint(_6144.y) + (_6022 & 65535u)), 2147483584u) >> 2u;
-                                                float3 _6172 = asfloat(rt_pool.Load3(rq2_tri + 24u));
+                                                float3 _6172 = asfloat(rt_pool.Load3(rq2_tri.z));
                                                 rt_count(5u, !(dot(cross(_6066 - _6123, _6172 - _6123), cross(_6066 - _6123, _6172 - _6123)) > 0.0f));
                                                 float _6173 = _6172.x;
                                                 float _6175 = _6172.y;

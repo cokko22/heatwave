@@ -8,6 +8,10 @@
 //! erfet/VI-FirstPerson, 03f6642e, src/main.cpp (final frame vs feedback).
 //! The director selection and stack call site below come from the local build.
 //! See also larpcity/larp#490 for the horizontal 16:9 convention.
+//!
+//! Every other view of the gameplay director's (`LARP_FOV`, the same scale; unset: the title's own) goes
+//! through the same handoff: there every camera of the director's is widened alike, blends too, so that
+//! nothing jumps where one camera gives way to another. Cutscenes have directors of their own.
 
 use larp_loader::callhook::{self, Regs};
 use std::sync::OnceLock;
@@ -103,10 +107,35 @@ impl Selection {
     }
 }
 
+/// The lens of the gameplay director alone on screen in any view but first person: what
+/// [`Selection::lens`] reads, whichever of its cameras it shows and while it blends two.
+///
+/// # Safety
+/// As [`Selection::lens`].
+unsafe fn other_lens(selected: Selection, base: usize, view: usize) -> Option<f32> {
+    let director = selected.director;
+    if selected.directors != 1 || director == 0 || director != selected.gameplay {
+        return None;
+    }
+    // SAFETY: the live gameplay director and a live or null view, as in `Selection::lens`.
+    unsafe {
+        if (director as *const usize).read() != base + GAMEPLAY_VTABLE
+            || ((director + 0x258) as *const u32).read() != 1
+            || view == 0
+            || (view as *const usize).read() != base + VIEW_VTABLE
+            || ((view + VIEW_MODE) as *const u32).read() == 2
+        {
+            return None;
+        }
+        Some(((director + 0x180 + FOV) as *const f32).read())
+    }
+}
+
+/// The title's lens and the angle asked for in its place, if one is.
 // SAFETY: called synchronously by the camera thread between selection
 // and publication, with the verified image mapped. The title holds both
 // winning objects alive here. No object pointer survives this call.
-unsafe fn gameplay_lens(base: usize) -> Option<f32> {
+unsafe fn gameplay_lens(base: usize) -> Option<(f32, f32)> {
     // SAFETY: the list counts, winners and class have just been committed
     // by 0xc6c9a7..0xc6caf5. All globals are in this build's mapped data.
     let selected = unsafe {
@@ -134,7 +163,9 @@ unsafe fn gameplay_lens(base: usize) -> Option<f32> {
             );
         }
     }
-    if !selected.gameplay_only() {
+    let first = requested().filter(|_| larp_hle::firstperson::on() && selected.gameplay_only());
+    let other = requested_elsewhere();
+    if first.is_none() && other.is_none() {
         return None;
     }
 
@@ -143,7 +174,15 @@ unsafe fn gameplay_lens(base: usize) -> Option<f32> {
         unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(base + VIEW_STATE) };
     // SAFETY: selected is the live gameplay selection and the accessor
     // returns a live view component or null.
-    unsafe { selected.lens(base, view_state()) }
+    unsafe {
+        let view = view_state();
+        if let Some(horizontal) = first
+            && let Some(lens) = selected.lens(base, view)
+        {
+            return Some((lens, horizontal));
+        }
+        Some((other_lens(selected, base, view)?, other?))
+    }
 }
 
 fn apply(lens: &mut f32, native: f32, horizontal: f32) {
@@ -157,10 +196,7 @@ fn apply(lens: &mut f32, native: f32, horizontal: f32) {
 }
 
 unsafe extern "C" fn before_publish(regs: *mut Regs) {
-    let Some(horizontal) = requested() else {
-        return;
-    };
-    if !larp_hle::firstperson::on() {
+    if requested().is_none() && requested_elsewhere().is_none() {
         return;
     }
     let base = BASE.load(Ordering::Acquire);
@@ -174,7 +210,7 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
         return;
     }
     // SAFETY: checked publisher call, during the camera update.
-    if let Some(native) = unsafe { gameplay_lens(base) } {
+    if let Some((native, horizontal)) = unsafe { gameplay_lens(base) } {
         // SAFETY: RCX points at the caller's aligned, private stack frame.
         // Only this field changes. The title publishes it at 0xf5202a.
         let lens = unsafe { &mut *((regs.rcx as usize + FOV) as *mut f32) };
@@ -199,6 +235,17 @@ fn requested() -> Option<f32> {
         let v: f32 = std::env::var("LARP_FIRST_PERSON_FOV").ok()?.trim().parse().ok()?;
         let v = (70.0..=120.0).contains(&v).then_some(v);
         tracing::info!(fov = ?v, "first-person FOV (LARP_FIRST_PERSON_FOV, horizontal degrees at 16:9)");
+        v
+    })
+}
+
+/// `LARP_FOV`, for every other view, read once.
+fn requested_elsewhere() -> Option<f32> {
+    static FOV: OnceLock<Option<f32>> = OnceLock::new();
+    *FOV.get_or_init(|| {
+        let v: f32 = std::env::var("LARP_FOV").ok()?.trim().parse().ok()?;
+        let v = (70.0..=120.0).contains(&v).then_some(v);
+        tracing::info!(fov = ?v, "field of view (LARP_FOV, horizontal degrees at 16:9)");
         v
     })
 }
@@ -322,6 +369,30 @@ mod tests {
         }
         view[0] = 0;
         assert_eq!(read(&director, &view), None);
+    }
+
+    #[test]
+    fn every_other_view_of_the_gameplay_director_is_widened_and_no_cutscene() {
+        let mut director = [0usize; 0x918 / 8];
+        let mut view = [0usize; 0x100 / 8];
+        director[0] = GAMEPLAY_VTABLE;
+        director[0x258 / 8] = 1;
+        director[(0x180 + FOV) / 8] = 50.0f32.to_bits() as usize;
+        view[0] = VIEW_VTABLE;
+        let address = director.as_ptr() as usize;
+        let game = Selection { director: address, gameplay: address, ..GAME };
+        // SAFETY: aligned local arrays covering all the fields read.
+        let read = |s: Selection, view: &[usize]| unsafe { other_lens(s, 0, view.as_ptr() as usize) };
+        for mode in [0, 1, 3] {
+            view[VIEW_MODE / 8] = mode;
+            assert_eq!(read(game, &view), Some(50.0));
+            // Another of its cameras, and two at once.
+            assert_eq!(read(Selection { class: 7, cameras: 2, ..game }, &view), Some(50.0));
+            assert_eq!(read(Selection { directors: 2, ..game }, &view), None);
+            assert_eq!(read(Selection { director: address + 8, ..game }, &view), None);
+        }
+        view[VIEW_MODE / 8] = 2;
+        assert_eq!(read(game, &view), None, "first person has an option of its own");
     }
 
     #[test]

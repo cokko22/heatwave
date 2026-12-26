@@ -179,7 +179,8 @@ struct Heap {
     /// The heap's table of raw view shifts (`super::host::write_shift`).
     shifts: Option<Arc<super::host::Shifts>>,
     /// Slots given back.
-    free: Apart<Mutex<Vec<u32>>>,
+    /// (by their [`class`])
+    free: Apart<Mutex<[Vec<u32>; 4]>>,
     /// Of each staging slot, the serial of the set of views of per-frame
     /// memory ([`FrameSet`]) that has it while the view there stands; 0:
     /// none (a slot of a kept view, a free one, or a view a change met).
@@ -218,7 +219,7 @@ pub(crate) fn use_region(
         step: step as usize,
         next: Apart(AtomicU32::new(0)),
         shifts,
-        free: Apart(Mutex::new(Vec::new())),
+        free: Apart(Mutex::new(Default::default())),
         base,
         slots,
         owner: (0..slots).map(|_| AtomicU64::new(0)).collect(),
@@ -271,7 +272,7 @@ unsafe impl Sync for Staged {}
 impl Drop for Staged {
     fn drop(&mut self) {
         if let Some(heap) = heap() {
-            heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
+            heap.free.lock().unwrap_or_else(|e| e.into_inner())[class_in(heap, self.slot)].push(self.slot);
         }
         // A running submission may still read it.
         if let Some(resource) = self.resource.take() {
@@ -457,7 +458,10 @@ impl Drop for Ended {
             for &slot in &slots {
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
-            heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
+            let mut free = heap.free.lock().unwrap_or_else(|e| e.into_inner());
+            for slot in slots {
+                free[class_in(heap, slot)].push(slot);
+            }
         }
         drop(framed);
         // A running submission may still read them.
@@ -1726,6 +1730,41 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     }
 }
 
+/// The class (0 to 3) of heap slot `index`: a raw view a list names begins as many dwords early as its
+/// slot's last two bits say (`larp_shader::emit`, `Lower::listed_shift`), so its shader reads no table.
+pub(crate) fn class(index: u32) -> u32 {
+    index % 4
+}
+
+/// [`class`] of staging slot `slot`.
+fn class_in(heap: &Heap, slot: u32) -> usize {
+    class(heap.base + slot) as usize
+}
+
+/// Whether `view` shows a buffer's bytes: its slot's class counts.
+fn of_bytes(view: &View) -> bool {
+    match view {
+        View::Shader(r, _) | View::Unordered(r, ..) => *r != 0 && crate::resource::buffer_bytes(*r as This).is_some(),
+        View::Placed(_, resource, _) => resource[0] == BUFFER,
+        View::Constant(..) => true,
+        View::Sampler(_) | View::ConsoleSampler(_) => false,
+    }
+}
+
+/// The class to make `view` at: what its host view most likely begins early by, its address in
+/// dwords (a copy of its memory lies as the title's does); none for any ([`of_bytes`]).
+pub(crate) fn shift_class(view: &View) -> Option<u32> {
+    of_bytes(view).then(|| match view {
+        View::Constant(..) => 0,
+        _ => range(view).map_or(0, |(start, _)| (start / 4 % 4) as u32),
+    })
+}
+
+/// Whether `view`, made `shift` bytes early at heap slot `index`, may be named there by a list.
+pub(crate) fn fits_shift(view: &View, index: u32, shift: u32) -> bool {
+    class(index) * 4 == shift || !of_bytes(view)
+}
+
 /// Makes `view`'s host view in a staging slot, as a kept view of record
 /// words `key`; what the list's entry is instead if it cannot.
 fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
@@ -1733,11 +1772,10 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         count(N::Direct);
         return Err(Got::Direct(view));
     };
-    let Some(slot) = with_mine(|m| m.slot(heap)) else {
+    let Some(mut slot) = with_mine(|m| m.slot(heap, shift_class(&view))) else {
         count(N::Direct);
         return Err(Got::Direct(view));
     };
-    let at = cpu(heap, slot);
     // Before the making: a change it does not see comes after.
     let stamp = SEQ.load(SeqCst);
     let null = of_nothing(&view);
@@ -1748,7 +1786,21 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     }
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts.
-    let resource = match super::host::make(&view, at) {
+    let mut made = super::host::make(&view, cpu(heap, slot));
+    if let Some(shift) = made.as_ref().map(|m| m.1).filter(|&s| !fits_shift(&view, heap.base + slot, s)) {
+        // (The guess was wrong: again, in a slot whose number says the shift.)
+        let other = with_mine(|m| {
+            m.slots[class_in(heap, slot)].push(slot);
+            m.slot(heap, Some(shift / 4))
+        });
+        let Some(other) = other else {
+            count(N::Direct);
+            return Err(Got::Direct(view));
+        };
+        slot = other;
+        made = super::host::make(&view, cpu(heap, slot));
+    }
+    let resource = match made {
         Some((resource, shift)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             #[cfg(feature = "diagnostics")]
@@ -1760,12 +1812,12 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         // The title's own null view: the host's null view of its kind,
         // staged like any other.
         None if null => {
-            super::host::null_for(&view, at);
+            super::host::null_for(&view, cpu(heap, slot));
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
             None
         }
         None => {
-            with_mine(|m| m.slots.push(slot));
+            with_mine(|m| m.slots[class_in(heap, slot)].push(slot));
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
         }
@@ -1909,7 +1961,8 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
 /// A thread's own: the staging slots it took and has not used, its set of
 /// views of per-frame memory, and the views it made at a bind in that set.
 struct Mine {
-    slots: Vec<u32>,
+    /// (by their [`class`])
+    slots: [Vec<u32>; 4],
     set: Arc<FrameSet>,
     /// The frame it began `set` in.
     framed_in: u64,
@@ -1929,7 +1982,7 @@ static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
         let mine = Arc::new(Mutex::new(Mine {
-            slots: Vec::new(),
+            slots: Default::default(),
             set: FrameSet::new(),
             framed_in: 0,
             fallback: Map::default(),
@@ -1982,7 +2035,7 @@ impl Mine {
     /// slot of the thread's set: it and its place in the set; what the
     /// list's entry is instead if it cannot.
     fn frame(&mut self, heap: &Heap, view: View, range: (u64, u64)) -> Result<(Arc<Framed>, u32), Got> {
-        let Some(slot) = self.slot(heap) else {
+        let Some(mut slot) = self.slot(heap, shift_class(&view)) else {
             count(N::Direct);
             return Err(Got::Direct(view));
         };
@@ -1993,8 +2046,19 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot)) else {
-            self.slots.push(slot);
+        let mut made = super::host::make(&view, cpu(heap, slot));
+        if let Some(shift) = made.as_ref().map(|m| m.1).filter(|&s| !fits_shift(&view, heap.base + slot, s)) {
+            // (As in [`make_kept`].)
+            self.slots[class_in(heap, slot)].push(slot);
+            let Some(other) = self.slot(heap, Some(shift / 4)) else {
+                count(N::Direct);
+                return Err(Got::Direct(view));
+            };
+            slot = other;
+            made = super::host::make(&view, cpu(heap, slot));
+        }
+        let Some((resource, shift)) = made else {
+            self.slots[class_in(heap, slot)].push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
         };
@@ -2035,18 +2099,27 @@ impl Mine {
         Ok((framed, position))
     }
 
-    /// A staging slot: one of the thread's, or of a block newly taken.
-    fn slot(&mut self, heap: &Heap) -> Option<u32> {
-        if let Some(slot) = self.slots.pop() {
+    /// A staging slot whose number says shift class `class` ([`shift_class`]; none: any, the classes
+    /// buffers rarely ask for first): one of the thread's, or of a block newly taken.
+    fn slot(&mut self, heap: &Heap, class: Option<u32>) -> Option<u32> {
+        let wanted: &[usize] = match class {
+            Some(0) => &[0],
+            Some(1) => &[1],
+            Some(2) => &[2],
+            Some(_) => &[3],
+            None => &[3, 2, 1, 0],
+        };
+        if let Some(slot) = wanted.iter().find_map(|&c| self.slots[c].pop()) {
             return Some(slot);
         }
         {
             let mut free = heap.free.lock().unwrap_or_else(|e| e.into_inner());
-            let n = free.len().min(BLOCK as usize);
-            let at = free.len() - n;
-            self.slots.extend(free.drain(at..));
+            if let Some(&c) = wanted.iter().find(|&&c| !free[c].is_empty()) {
+                let at = free[c].len().saturating_sub(BLOCK as usize);
+                self.slots[c].extend(free[c].drain(at..));
+            }
         }
-        if self.slots.is_empty() {
+        if wanted.iter().all(|&c| self.slots[c].is_empty()) {
             let first = heap.next.fetch_add(BLOCK, Relaxed);
             if first.checked_add(BLOCK).is_none_or(|end| end > heap.slots) {
                 heap.next.fetch_sub(BLOCK, Relaxed);
@@ -2059,9 +2132,11 @@ impl Mine {
                 });
                 return None;
             }
-            self.slots.extend(first..first + BLOCK);
+            for slot in first..first + BLOCK {
+                self.slots[class_in(heap, slot)].push(slot);
+            }
         }
-        self.slots.pop()
+        wanted.iter().find_map(|&c| self.slots[c].pop())
     }
 }
 
@@ -2472,7 +2547,7 @@ pub(crate) fn line(frames: f64) {
     let placed: usize =
         SHARED.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
     let (taken, back, slots) = heap().map_or((0, 0, 0), |h| {
-        (h.next.load(Relaxed), h.free.lock().unwrap_or_else(|e| e.into_inner()).len(), h.slots)
+        (h.next.load(Relaxed), h.free.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>(), h.slots)
     });
     let refused: u64 = c[N::Refused as usize..N::Refused as usize + 6].iter().sum();
     tracing::debug!(

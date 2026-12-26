@@ -21,10 +21,11 @@ FIRST START
 
 IN THE GAME
 F9  performance panel        F10  settings menu        F7  first person
+Keys are changed on the Keybinds page of Heatwave.
 
 SCREEN EFFECTS (Effects page)
-Depth of field, vignettes, heat haze, film grain, lens flares and motion blur, each on
-or off. Series S starts without the first ones, Series X and PS5 Pro with all of them.
+Depth of field, vignettes, heat haze, film grain, lens flares, chromatic aberration and
+motion blur, each on or off, and how strong the bloom is. Series S starts without the first ones, Series X and PS5 Pro with all of them.
 
 FRAME GENERATION (Graphics page)
 - XeSS  Intel's, through OptiScaler. 2x to 4x. Needs the FSR upscaler. Runs on any
@@ -40,6 +41,7 @@ YOUR SAVES are in data\. Do not delete that folder.
 
 LICENCE
 Heatwave is free software, GPL-3.0-or-later (licenses\Heatwave-GPL-3.0.txt). It is
-based on VIctory, larp, VODKA and LarpCeption. Its source is in
-heatwave-source.zip. The other programs' licences are in licenses\, and
+based on VIctory, larp, VODKA and LarpCeption. The source of each version is at
+https://github.com/cokko22/heatwave (its release, "Source code"). The other
+programs' licences are in licenses\, and
 licenses\THIRD-PARTY.txt says what each file is.

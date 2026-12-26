@@ -904,6 +904,25 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
 }
 
 #[cfg(test)]
+mod copy_run_tests {
+    use super::copy_waits;
+
+    #[test]
+    fn copies_on_end_wait_only_where_they_touch_the_same_bytes() {
+        const A: usize = 0x10;
+        const B: usize = 0x20;
+        let owed = [[(A, 0, 64), (B, 0, 64)]];
+        // Other bytes, or the same source read twice: no wait.
+        assert!(!copy_waits(&owed, [(A, 64, 64), (B, 64, 64)]) && !copy_waits(&owed, [(A, 0, 64), (B, 64, 64)]));
+        // Reads what was written, writes it again, writes what was read; by one byte too.
+        assert!(copy_waits(&owed, [(B, 63, 4), (A, 100, 4)]));
+        assert!(copy_waits(&owed, [(A, 128, 8), (B, 60, 8)]));
+        assert!(copy_waits(&owed, [(B, 512, 8), (A, 0, 8)]));
+        assert!(!copy_waits(&[], [(A, 0, 64), (A, 0, 64)]));
+    }
+}
+
+#[cfg(test)]
 mod seen_index_tests {
     use super::{This, seen_index};
     use std::{collections::HashMap, hint::black_box, time::Instant};
@@ -1565,6 +1584,32 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
     Some(unsafe { data.add(offset as usize) })
 }
 
+thread_local! {
+    /// The next call of the stream being translated is a buffer copy too (`thin`'s `translate`): the wait behind
+    /// this one and the wait before that one are one place.
+    static COPY_FOLLOWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The copies recorded since the last wait whose wait behind is still to be recorded: of each, its source and
+    /// its destination ([`Piece`]). Never left standing past [`copy_buffer_region`].
+    static OWED: std::cell::RefCell<Vec<[Piece; 2]>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Bytes of a host buffer: the buffer, where they begin, how many.
+type Piece = (usize, u64, u64);
+
+/// Whether a copy `next` (source, destination) has to wait for those of `owed` recorded before it: it reads what
+/// one of them writes, or writes what one of them reads or writes.
+fn copy_waits(owed: &[[Piece; 2]], next: [Piece; 2]) -> bool {
+    let meet = |a: Piece, b: Piece| a.0 == b.0 && a.1 < b.1 + b.2 && b.1 < a.1 + a.2;
+    owed.iter().any(|&[from, to]| meet(next[0], to) || meet(next[1], to) || meet(next[1], from))
+}
+
+/// The wait behind the copies of [`OWED`], if there are any.
+fn pay_copies(list: &crate::host::HostList) {
+    if OWED.with_borrow_mut(|o| !std::mem::take(o).is_empty()) {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    }
+}
+
 /// A GPU copy of the title's, `len` bytes from title address `src` to
 /// `dst`, of which a side is memory the GPU owns
 /// (`crate::regions::owned`), or whose source lies in a buffer object of
@@ -1575,9 +1620,10 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
 /// declared written and put back into title memory after the submission. A
 /// buffer object's copy holds the object's bytes as they were at the
 /// recording (its first use uploads them; `tex_cmd_copy`'s staging buffer
-/// is released right after the copy is recorded). False otherwise: the copy
+/// is released right after the copy is recorded). With `follows` the wait
+/// behind it is left to the caller ([`OWED`]). False otherwise: the copy
 /// is done in title memory at submission, as before.
-fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> bool {
+fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64, follows: bool) -> bool {
     let n = len as usize;
     // A buffer object of the class as the destination leaves it first: the
     // copy then finds its mirrored copy.
@@ -1630,12 +1676,29 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    // Copies on end wait for the work before the first and are waited for behind the last; between them only one
+    // that touches another's bytes waits. (25 times a frame a wait of everything behind a copy stood right before
+    // a wait of everything ahead of the next, some 1 to 2.4 us each on an RX 6650 XT, 2026-12-26.)
+    let same = std::sync::Arc::ptr_eq(&from, &to);
+    let piece = |b: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, at: u64| -> Piece { (windows::core::Interface::as_raw(b) as usize, at, len) };
+    let touched = [piece(&from.buffer, at), piece(&to.buffer, into)];
+    let stands = OWED.with_borrow(|o| (!o.is_empty()).then(|| copy_waits(o, touched)));
+    match stands {
+        Some(false) if !same => {}
+        Some(_) if !same => {
+            crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
+            OWED.with_borrow_mut(Vec::clear);
+        }
+        _ => {
+            pay_copies(list);
+            crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        }
+    }
     crate::cardzones::own(list, crate::cardzones::COPIES);
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
-        if std::sync::Arc::ptr_eq(&from, &to) {
+        if same {
             // One buffer: through one of the list's own.
             use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
             let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
@@ -1655,7 +1718,10 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    OWED.with_borrow_mut(|o| o.push(touched));
+    if !follows {
+        pay_copies(list);
+    }
     true
 }
 
@@ -1671,13 +1737,26 @@ extern "system" fn copy_buffer_region(
 ) {
     let _timed = crate::recordtimes::time(crate::recordtimes::Kind::Copy);
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
-    if let Some(list) = host_list(this)
-        && let Some(to) = buffer_range(dst, dst_offset, len)
+    let follows = COPY_FOLLOWS.replace(false);
+    let Some(list) = host_list(this) else {
+        // (No list: nothing was recorded, and nothing is owed.)
+        OWED.with_borrow_mut(Vec::clear);
+        return;
+    };
+    let mut owned = false;
+    if let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
         && !crate::rt::size_copied(list, to as usize, from as usize, len)
-        && !copy_owned(list, to as u64, from as u64, len)
     {
-        list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
+        owned = copy_owned(list, to as u64, from as u64, len, follows);
+        if !owned {
+            pay_copies(list);
+            list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
+        }
+    }
+    // (A copy that recorded nothing here ends the run.)
+    if !(owned && follows) {
+        pay_copies(list);
     }
 }
 
@@ -1726,7 +1805,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
-    ) && !copy_owned(list, to as u64, from as u64, a.min(b))
+    ) && !copy_owned(list, to as u64, from as u64, a.min(b), false)
     {
         list.defer_copy(to, from, a.min(b) as usize, crate::host::StepFrom::CopyResource);
     }
@@ -2446,7 +2525,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
-        && !copy_owned(list, dst, src, len)
+        && !copy_owned(list, dst, src, len, false)
     {
         let len = len as usize;
         list.defer(move || {

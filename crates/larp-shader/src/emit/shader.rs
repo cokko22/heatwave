@@ -129,6 +129,21 @@ pub fn heap_view_slot() -> u32 {
     view_title_limit() + 1
 }
 
+/// `LARP_SHORT_INDEXES` (on; `0`: off): fewer steps on the way to a view, the same view and bytes. Of
+/// the 1,000 programs that cost the most on the card, AMD's compiler made 44 scalar steps where the
+/// console's own code has 17 (a hundred of its instructions), most of them these holds (2026-12-26).
+pub(crate) fn short_indexes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SHORT_INDEXES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The heap view's second place ([`heap_view_slot`]): the last slot before the null slot at the
+/// heap's end ([`view_heap_limit`]), above every slot a list names. None without that limit.
+pub fn heap_view_last() -> Option<u32> {
+    let null = view_heap_limit();
+    (null > heap_view_slot() && short_indexes()).then(|| null - 1)
+}
+
 /// Entries of the loop report's buffer ([`loop_report_slot`]), a power of
 /// two; an entry is four dwords.
 pub const LOOP_REPORT_ENTRIES: u32 = 1 << 16;

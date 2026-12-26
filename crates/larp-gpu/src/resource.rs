@@ -349,6 +349,16 @@ pub(crate) fn depth_and_unordered(this: This) -> bool {
     !this.is_null() && resource(this).desc.flags & 6 == 6
 }
 
+/// Whether `this` may share its memory with other shadow maps (`crate::depthslots`): the title's shape of
+/// one. (Its host copy does if it is a placed one, `HostTexture::pooled`.)
+pub(crate) fn shadow_map(this: This) -> bool {
+    !this.is_null() && {
+        let d = &resource(this).desc;
+        d.flags & 2 != 0 && d.format == R16_TYPELESS && d.mip_levels == 1
+    }
+}
+const R16_TYPELESS: u32 = 53;
+
 /// The colour twin of a depth texture the title also writes as unordered
 /// access. The console allows both on one texture; the host gives a depth
 /// texture no unordered access, so shaders write a colour texture of the
@@ -412,6 +422,33 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Whether a depth texture's twin is made with the first view or barrier that needs it
+/// (`LARP_LAZY_DEPTH_TWIN=1`, after larpcity/larp #721), else with the texture's host copy.
+fn lazy_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_LAZY_DEPTH_TWIN").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "depth textures: their colour twins are made when shaders first need them (LARP_LAZY_DEPTH_TWIN=1)");
+        on
+    })
+}
+
+/// [`host_side`] of a texture whose twin is needed now: made if it was not ([`lazy_twins`]).
+pub(crate) fn host_side_with_twin(this: This) -> Option<Made> {
+    let (host, twin) = host_side(this)?;
+    if twin.is_some() || !lazy_twins() || !depth_and_unordered(this) {
+        return Some((host, twin));
+    }
+    let r = resource(this);
+    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let (host, twin) = made.as_mut()?;
+    if twin.is_none() && !r.host.no_twin.load(std::sync::atomic::Ordering::Relaxed) {
+        *twin = twin_of(&r.desc, &host.texture, r.data() as usize);
+        r.host.no_twin.store(twin.is_none(), std::sync::atomic::Ordering::Relaxed);
+    }
+    made.clone()
+}
+
 /// The twin's texture, for the unordered access views of `this`.
 pub(crate) fn twin_resource<'a>(
     this: This,
@@ -419,7 +456,7 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let (_, twin) = host_side_with_twin(this)?;
     #[cfg(feature = "diagnostics")]
     if let Some(t) = &twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -437,7 +474,7 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let (_, twin) = host_side_with_twin(this)?;
     let twin = twin?;
     #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
@@ -1397,6 +1434,8 @@ struct Hosted {
     clear: Option<[u32; 5]>,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
+    /// The same of its twin ([`host_side_with_twin`]).
+    no_twin: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// Its contents come from the title's events (`crate::texevents`). Its
@@ -1791,7 +1830,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
             )
         });
-        let twin = twin_of(&r.desc, &texture, r.data() as usize);
+        let twin = if lazy_twins() { None } else { twin_of(&r.desc, &texture, r.data() as usize) };
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
         // name.
@@ -3002,6 +3041,7 @@ fn new_resource(
             // then color or depth and stencil: 5 words) or null.
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             refused: std::sync::atomic::AtomicBool::new(false),
+            no_twin: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),
@@ -3079,9 +3119,11 @@ impl Drop for Resource {
         }
         if let Backing::Address(at) = self.backing {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
-            if self.desc.flags & 6 == 6 {
-                let me = std::ptr::from_ref::<Resource>(self) as usize;
+            let me = std::ptr::from_ref::<Resource>(self) as usize;
+            if self.desc.flags & 2 != 0 {
                 crate::depthslots::gone(me, at as usize);
+            }
+            if self.desc.flags & 6 == 6 {
                 DEPTH_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&me);
                 DEPTH_MADE.lock().unwrap_or_else(|e| e.into_inner()).remove(&me);
             }
@@ -3295,8 +3337,12 @@ pub(crate) extern "system" fn create_at_address(
                 Vec::new()
             };
             crate::poolheap::member(object, address as usize, (address + title.size) as usize, plain, casts.into_boxed_slice());
-            if desc.flags & 6 == 6 {
+            // (Its shadow maps are depth alone where it makes the smaller ones by drawing, `apps/larp`
+            // `shadow_drawing`: with this asked of both flags 215 of them had 247 MB of their own.)
+            if desc.flags & 2 != 0 {
                 crate::depthslots::member(object, address as usize, plain);
+            }
+            if desc.flags & 6 == 6 {
                 DEPTH_WRITTEN
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

@@ -29,6 +29,65 @@ pub(crate) fn ticks() -> u64 {
 /// [`LIMIT_MS`] in [`ticks`], by the slowest processor that runs this (2.5 GHz): [`said`] looks again.
 pub(crate) const LIMIT: u64 = LIMIT_MS * 2_500_000;
 
+thread_local! {
+    /// When this thread began its list, and what it had run on a processor by then: both in [`ticks`].
+    static LIST_BEGAN: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// What this thread has run on a processor so far, in [`ticks`].
+fn ran() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn QueryThreadCycleTime(thread: isize, cycles: *mut u64) -> i32;
+    }
+    let mut cycles = 0;
+    // SAFETY: this thread's own handle and a place for the number.
+    unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+    cycles
+}
+
+/// This thread begins a list: [`said`] tells how long it was off the processor since. (One question of
+/// the system a list, not one a call.)
+pub(crate) fn list_begins() {
+    LIST_BEGAN.set((ticks(), ran()));
+}
+
+/// Of the time from `began` to `now`, what the thread did not run: it waited, or another had its place.
+fn off(began: (u64, u64), now: (u64, u64)) -> u64 {
+    now.0.saturating_sub(began.0).saturating_sub(now.1.saturating_sub(began.1))
+}
+
+#[test]
+fn a_thread_that_sleeps_is_off_the_processor_and_one_that_works_is_on_it() {
+    let began = (ticks(), ran());
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let slept = (ticks(), ran());
+    assert!(off(began, slept) > (slept.0 - began.0) / 10 * 9);
+    // (The best of several: the machine may be busy.)
+    let least = (0..20)
+        .map(|_| {
+            let began = (ticks(), ran());
+            while ticks() - began.0 < 2_000_000 {
+                std::hint::spin_loop();
+            }
+            let now = (ticks(), ran());
+            off(began, now) as f64 / (now.0 - began.0) as f64
+        })
+        .fold(1.0, f64::min);
+    assert!(least < 0.2, "{least}");
+}
+
+/// `lock`, taken: where another thread has it, the wait is a part ([`part`]) named `what`.
+#[inline]
+pub(crate) fn locked<'a, T>(what: &'static str, lock: &'a std::sync::Mutex<T>) -> std::sync::MutexGuard<'a, T> {
+    match lock.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => part(what, || lock.lock().unwrap_or_else(|e| e.into_inner())),
+    }
+}
+
 /// `work`, kept for [`said`] as a part named `what` if it was long. (Two readings of the counter: it
 /// stands around what runs thousands of times a frame.)
 #[inline]
@@ -76,6 +135,8 @@ pub(crate) fn said(what: &str, from: u64) {
     static AT: std::sync::OnceLock<(u64, Instant)> = std::sync::OnceLock::new();
     static SAID: AtomicU64 = AtomicU64::new(0);
     let now = (ticks(), Instant::now());
+    let began = LIST_BEGAN.get();
+    let away = if began.0 == 0 { 0 } else { off(began, (now.0, ran())) };
     let &(ticks0, at0) = AT.get_or_init(|| {
         std::thread::sleep(std::time::Duration::from_millis(1));
         now
@@ -105,8 +166,9 @@ pub(crate) fn said(what: &str, from: u64) {
     let parts: Vec<String> = parts.iter().map(|(what, us)| format!("{what} {:.1}", *us as f64 / 1e3)).collect();
     tracing::info!(
         thread = std::thread::current().name().unwrap_or("?"),
-        "a call held its thread: {what} {ms:.1} ms; of it: {}",
-        if parts.is_empty() { "nothing known".to_owned() } else { parts.join(", ") }
+        "a call held its thread: {what} {ms:.1} ms; of it: {}; since its list began the thread was off the processor {:.1} ms",
+        if parts.is_empty() { "nothing known".to_owned() } else { parts.join(", ") },
+        away as f64 / rate
     );
 }
 

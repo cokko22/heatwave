@@ -334,6 +334,8 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
         let host = heap.host().unwrap();
         assert_eq!(state.heap_buffers(&list), host.strides_gpu());
     }
+    // (A look ahead at both, beside the list that holds them.)
+    look_ahead_now();
     for heap in &heaps {
         assert!(list.kept_for_test(heap.host().unwrap().strides_buffer().unwrap()));
     }
@@ -354,6 +356,8 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
         }
     }
     drop(heaps);
+    // Nothing is looked at of heaps that are gone.
+    assert_eq!(look_ahead_now(), 0);
     let guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
     for &at in &host_pointers {
         assert!(
@@ -1765,6 +1769,10 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
 /// Draws recorded on the host GPU since the last frame line.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
+/// Root signatures set (every root argument goes again after one) and pipelines set since the last frame
+/// line: for draws, for dispatches, and the same two for pipelines.
+pub(crate) static ROOTS_SET: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
@@ -1863,6 +1871,8 @@ struct Picked {
 #[derive(Default)]
 struct Picks {
     passes: u64,
+    /// The title's heap these are the slots of (its address; 0 until the first pass).
+    heap: usize,
     /// The counts of copy changes (`descriptor::stage::seq`) and of ended
     /// views (`descriptor::ended_count`) the last pass began at.
     seq: u64,
@@ -2081,6 +2091,48 @@ mod note_tests {
         Some(Picked { copy: None, watch, entry })
     }
 
+    /// Looked at ahead and again for what changed since, the tables end as with one look at the end
+    /// ([`super::look_ahead`]): whatever a slot read in between leaves nothing behind.
+    #[test]
+    fn a_look_ahead_leaves_what_one_look_at_the_end_does() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let (mut ahead, mut plain) = (Picks::default(), Picks::default());
+        let mut world: Vec<Option<((u64, u64), Option<u32>)>> = vec![None; 300];
+        let mut named = std::collections::BTreeSet::new();
+        for step in 0..6_000 {
+            let slot = next(300) as usize;
+            world[slot] = (next(4) != 0).then(|| {
+                let at = next(1 << 22) * 256;
+                ((at, at + 256 + next(3) * (1 << 19)), (next(3) != 0).then(|| next(500) as u32))
+            });
+            named.insert(slot as u32);
+            let now = |world: &Vec<Option<((u64, u64), Option<u32>)>>, slot: u32| world[slot as usize].and_then(|(watch, entry)| picked(watch, entry));
+            // Ahead: at any moment, some of what is named (a slot written during the look is named again).
+            if next(9) == 0 {
+                for &slot in &named {
+                    ahead.note(slot, now(&world, slot));
+                }
+            }
+            if step % 97 == 0 {
+                for &slot in &named {
+                    ahead.note(slot, now(&world, slot));
+                    plain.note(slot, now(&world, slot));
+                }
+                named.clear();
+                assert_eq!(ahead.by.entry, plain.by.entry);
+                assert!(ahead.by.watch.0.iter().zip(&plain.by.watch.0).all(|(a, b)| a == b));
+                assert_eq!((ahead.slots.len(), ahead.by.views), (plain.slots.len(), plain.by.views));
+                assert!(ahead.slots.iter().all(|(slot, a)| plain.slots.get(slot).is_some_and(|b| a.same(b))));
+            }
+        }
+    }
+
     /// A slot looked at again changes the tables only where it reads something else, and they are then
     /// as if it had been taken out and put in.
     #[test]
@@ -2281,7 +2333,11 @@ impl HeapBufferPassFrame {
                 None => break,
                 Some(running) if running == frame && !*WAIT => return HeapPassTurn::Running,
                 // (Another frame's: this one's comes after it.)
-                Some(_) => pass = HEAP_BUFFER_PASS_ENDED.wait(pass).unwrap_or_else(|e| e.into_inner()),
+                Some(_) => {
+                    pass = crate::slow::part("the last frame's pass over the buffer views", || {
+                        HEAP_BUFFER_PASS_ENDED.wait(pass).unwrap_or_else(|e| e.into_inner())
+                    });
+                }
             }
         }
         pass.running = Some(frame);
@@ -2483,6 +2539,132 @@ fn look_together(
         }
     }
     found
+}
+
+/// The slots of `host` whose buffer view may read something else than `picks` knows, and whether that is all of
+/// them: those named since the last look. The counts a look goes by are moved on before anything is resolved.
+/// `why`: how many each kind of event named.
+fn slots_named(picks: &mut Picks, host: &crate::descriptor::host::HostHeap, why: &mut [u64; 5]) -> (Vec<u32>, bool) {
+    // The counts before anything is resolved: what this pass finds
+    // shows every change and release up to them, and a later one names
+    // its slots at the next pass.
+    let seq = crate::descriptor::stage::seq();
+    let ended = crate::descriptor::ended_count();
+    let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
+    let entries = crate::descriptor::ended_in(picks.ended, ended);
+    let mut slots = host.buffer_changes();
+    let all = match (picks.passes, changes, entries) {
+        (1.., Some(changes), Some(entries)) => {
+            let written = slots.len();
+            for entry in entries {
+                slots.extend(
+                    picks
+                        .by
+                        .entry
+                        .range((entry, 0)..=(entry, u32::MAX))
+                        .map(|&(_, slot)| slot),
+                );
+            }
+            let released = slots.len();
+            if !changes.is_empty() {
+                let changes = joined(changes);
+                picks.by.watch.met(&changes, &mut slots);
+            }
+            why[0] = written as u64;
+            why[1] = (released - written) as u64;
+            why[2] = (slots.len() - released) as u64;
+            false
+        }
+        _ => {
+            slots.extend(host.buffer_slots());
+            slots.extend(picks.slots.keys().copied());
+            true
+        }
+    };
+    slots.sort_unstable();
+    slots.dedup();
+    if all {
+        why[3] = slots.len() as u64;
+    }
+    picks.seq = seq;
+    picks.ended = ended;
+    picks.passes += 1;
+    (slots, all)
+}
+
+/// How long the parts of the pass took since the last line, in microseconds: the looks in a list, what a list
+/// takes from them, the looks ahead; and the slots looked at ahead.
+pub(crate) static HEAP_LOOKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The frame's submissions are made: what the title and the layer changed of the buffer views in the last pass's
+/// heap is looked at now, on a thread of its own, so that the next frame's pass ([`State::heap_buffers`]) finds
+/// little left. The pass ran inside the translation of the first list that needs it, 3 to 5 ms in most frames
+/// and up to 20, with the title waiting for that list: 22 of 41 calls that held a thread in a drive (2026-12-26).
+///
+/// It changes nothing of what a list is given: a look only notes what a slot reads now, under the lock the pass
+/// takes, and the pass looks again at every slot named since. `LARP_LOOK_AHEAD=0`: the pass does all of it.
+pub(crate) fn look_ahead() {
+    static TO: std::sync::LazyLock<Option<std::sync::mpsc::SyncSender<()>>> = std::sync::LazyLock::new(|| {
+        let on = cfg!(not(feature = "diagnostics")) && std::env::var("LARP_LOOK_AHEAD").as_deref().map(str::trim) != Ok("0");
+        tracing::info!(on, "buffer views picked by index: looked at ahead, on a thread of its own (LARP_LOOK_AHEAD=0 off)");
+        if !on {
+            return None;
+        }
+        let (to, asked) = std::sync::mpsc::sync_channel::<()>(1);
+        std::thread::Builder::new()
+            .name("larp-look-ahead".into())
+            .spawn(move || {
+                crate::host::waited_for_thread();
+                while asked.recv().is_ok() {
+                    let began = std::time::Instant::now();
+                    let looked = look_ahead_now();
+                    HEAP_LOOKS[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    HEAP_LOOKS[3].fetch_add(looked as u64, Ordering::Relaxed);
+                }
+            })
+            .ok()
+            .map(|_| to)
+    });
+    if let Some(to) = &*TO {
+        // (One asked for already looks at what there is when it begins.)
+        let _ = to.try_send(());
+    }
+}
+
+/// [`look_ahead`]'s work: how many slots were looked at.
+fn look_ahead_now() -> usize {
+    let _echo = crate::descriptor::host::suppress_pass_echo();
+    let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(kept) = kept.as_mut() else { return 0 };
+    let mut looked = 0;
+    for (&host, picks) in kept.iter_mut() {
+        // (The first pass over a heap looks at all of it, and is the list's own.)
+        if picks.passes == 0 || picks.heap == 0 {
+            continue;
+        }
+        // SAFETY: an entry goes in its heap's drop ([`forget_heap`]), under this lock and before anything of the
+        // heap does: while it stands here both live.
+        let (heap, host) = unsafe {
+            (&*(picks.heap as *const crate::descriptor::Heap), &*(host as *const crate::descriptor::host::HostHeap))
+        };
+        let mut why = [0u64; 5];
+        let (slots, _) = slots_named(picks, host, &mut why);
+        for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
+            count.fetch_add(n, Ordering::Relaxed);
+        }
+        if slots.len() >= SLOTS_TOGETHER && crate::beside::on() {
+            for (&index, now) in slots.iter().zip(look_together(heap, host, &slots)) {
+                picks.note(index, now);
+            }
+        } else {
+            for &index in &slots {
+                let now = look(heap, host, index);
+                picks.note(index, now);
+            }
+        }
+        looked += slots.len();
+    }
+    looked
 }
 
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
@@ -4001,6 +4183,7 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            ROOTS_SET[usize::from(compute)].fetch_add(1, Ordering::Relaxed);
             self.sent.begin(compute);
         }
         // By host object: a title pipeline released and another made at its
@@ -4009,6 +4192,7 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
+            ROOTS_SET[2 + usize::from(compute)].fetch_add(1, Ordering::Relaxed);
             // The title may release the pipeline before it submits the list:
             // kept with its root signature under one lock; the name is noted
             // at its first bind on this list only (upstream #2416).
@@ -4048,7 +4232,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                match self.table_lists(list, t, plan, compute, &mut made) {
+                match crate::slow::part("its tables' lists", || self.table_lists(list, t, plan, compute, &mut made)) {
                     Some(view) => Some(view),
                     None => {
                         made.clear();
@@ -4086,7 +4270,7 @@ impl State {
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
                 let writes = writes && t.stores_by_address;
-                let Some(ready) = self.memory_ready(list, compute, writes) else {
+                let Some(ready) = crate::slow::part("title memory by address", || self.memory_ready(list, compute, writes)) else {
                     once!(
                         "draw: dropped, its shader reads title memory by address and no view heap holds its views"
                     );
@@ -4175,7 +4359,7 @@ impl State {
                     if srv && slot == larp_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
-                        match self.heap_buffers(list) {
+                        match crate::slow::part("the pass over the buffer views picked by index", || self.heap_buffers(list)) {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
@@ -4580,56 +4764,15 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = crate::slow::locked("the look ahead still going on", &HEAP_PICKS);
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
             .or_default();
-        // The counts before anything is resolved: what this pass finds
-        // shows every change and release up to them, and a later one names
-        // its slots at the next pass.
-        let seq = crate::descriptor::stage::seq();
-        let ended = crate::descriptor::ended_count();
-        let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
-        let entries = crate::descriptor::ended_in(picks.ended, ended);
-        let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
-        let all = match (picks.passes, changes, entries) {
-            (1.., Some(changes), Some(entries)) => {
-                let written = slots.len();
-                for entry in entries {
-                    slots.extend(
-                        picks
-                            .by
-                            .entry
-                            .range((entry, 0)..=(entry, u32::MAX))
-                            .map(|&(_, slot)| slot),
-                    );
-                }
-                let released = slots.len();
-                if !changes.is_empty() {
-                    let changes = joined(changes);
-                    picks.by.watch.met(&changes, &mut slots);
-                }
-                why[0] = written as u64;
-                why[1] = (released - written) as u64;
-                why[2] = (slots.len() - released) as u64;
-                false
-            }
-            _ => {
-                slots.extend(host.buffer_slots());
-                slots.extend(picks.slots.keys().copied());
-                true
-            }
-        };
-        slots.sort_unstable();
-        slots.dedup();
-        if all {
-            why[3] = slots.len() as u64;
-        }
-        picks.seq = seq;
-        picks.ended = ended;
-        picks.passes += 1;
+        picks.heap = std::ptr::from_ref(heap) as usize;
+        #[allow(unused_mut)]
+        let (mut slots, all) = slots_named(picks, host, &mut why);
         // In a diagnostics build, the sweep: a share of the heap's buffer
         // slots at every pass, named or not, so that each is looked at once
         // in `SWEEP_PASSES` passes. It checks the events above: a slot it
@@ -4786,18 +4929,13 @@ impl State {
             }
             changed += u64::from(picks.note(index, now));
         }
+        let looked = started.elapsed().as_micros() as u64;
+        HEAP_LOOKS[0].fetch_add(looked, Ordering::Relaxed);
         // The copies of memory the GPU owns, most of them, are only held, all by one reference. Of
         // the others, the span the picked views cover ([`Tables`]' own).
         let views = picks.by.views;
         list.hold_set(picks.by.sets.take());
         let copies = picks.by.held.len() + picks.by.spans.len();
-        let refreshed: Vec<Copy> = picks
-            .by
-            .spans
-            .values()
-            .map(|span| (span.shadow.clone(), span.covers.0, span.covers.1))
-            .collect();
-        drop(kept);
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in one run, before they were
@@ -4809,32 +4947,26 @@ impl State {
             std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
-        for (shadow, from, to) in &refreshed {
-            if shadow.unwatched() {
-                // By the copy's number: a copy made where one let go was
-                // (`shadow::let_go_idle`) has never been refreshed.
-                let key = shadow.id() as usize;
-                // At most one whole refresh of it a frame.
-                const EVERY: u64 = 1;
-                match whole.get(&key) {
-                    Some(&last) if frame < last + EVERY => continue,
-                    _ => {
-                        whole.insert(key, frame);
-                    }
-                }
-            }
-            shadow.refresh(
-                list,
-                *from,
-                to - from,
-                Ask::sized(Who::HeapViews, to - from),
-            );
+        // At most one whole refresh of a copy a frame, by the copy's number: a copy made where one let go was
+        // (`shadow::let_go_idle`) has never been refreshed.
+        let mut due = |shadow: &crate::shadow::Shadow| {
+            !shadow.unwatched() || whole.insert(shadow.id() as usize, frame) != Some(frame)
+        };
+        let spans = picks.by.spans.values().filter(|s| due(&s.shadow)).map(|s| (&s.shadow, s.covers.0, s.covers.1 - s.covers.0));
+        #[cfg(not(feature = "diagnostics"))]
+        list.refresh_all(spans, copies, |len| Ask::sized(Who::HeapViews, len));
+        // (One by one, with what the checks of that build note at each.)
+        #[cfg(feature = "diagnostics")]
+        for (shadow, from, len) in spans {
+            shadow.refresh(list, from, len, Ask::sized(Who::HeapViews, len));
         }
+        drop(kept);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(copies as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         let took = started.elapsed().as_micros() as u64;
         HEAP_BUFFER_MICROS.fetch_add(took, Ordering::Relaxed);
+        HEAP_LOOKS[1].fetch_add(took.saturating_sub(looked), Ordering::Relaxed);
         HEAP_PASS_LONGEST[0].fetch_max(took, Ordering::Relaxed);
         HEAP_PASS_LONGEST[1].fetch_max(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_LONGEST[2].fetch_add(u64::from(all), Ordering::Relaxed);
@@ -4848,7 +4980,7 @@ impl State {
                 slots = slots.len(),
                 views,
                 copies,
-                asked = refreshed.len(),
+                asked = copies,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"
             );
@@ -5107,7 +5239,7 @@ impl State {
                 self.sent.forget(true, param);
             }
             // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
+            _ => crate::slow::part("the driver's Dispatch", || unsafe { list.list.Dispatch(x, y, z) }),
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -7337,7 +7469,7 @@ impl State {
         };
         let chunk = buffer.as_raw() as usize;
         if !self.list_views.contains_key(&(heap_key, chunk)) {
-            let view = self.single(heap_key, host)?;
+            let view = self.single(heap_key, host, None)?;
             // SAFETY: a live buffer.
             let width = unsafe { buffer.GetDesc() }.Width;
             host.raw_at(view, &buffer, 0, width);
@@ -7578,7 +7710,7 @@ impl State {
                     let index = match kept_as(Own::Refused) {
                         Some(index) => index,
                         None => {
-                            let index = self.single(heap_key, host)?;
+                            let index = self.single(heap_key, host, None)?;
                             host.make_null_for(index, &view);
                             index
                         }
@@ -7656,7 +7788,7 @@ impl State {
                         constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                     }
                     Some(Constants::At(buffer, offset)) => {
-                        let index = self.single(heap_key, host)?;
+                        let index = self.single(heap_key, host, Some(0))?;
                         // (With the room a constant buffer view of them had:
                         // each source holds them on 256 bytes.)
                         host.raw_at(
@@ -7684,11 +7816,7 @@ impl State {
                 let index = match kept_as(Own::View) {
                     Some(index) => index,
                     None => {
-                        let index = self.single(heap_key, host)?;
-                        if let Some(resource) = host.make_held(index, &view) {
-                            self.held.push(HeldResource(resource));
-                        }
-                        index
+                        self.single_view(heap_key, host, &view)?
                     }
                 };
                 null_read(&view);
@@ -7733,10 +7861,7 @@ impl State {
         let Some(view) = crate::descriptor::view(handle) else {
             return Some(host.title_null());
         };
-        let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, &view) {
-            self.held.push(HeldResource(resource));
-        }
+        let index = self.single_view(heap_key, host, &view)?;
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         Some(index)
@@ -7756,10 +7881,7 @@ impl State {
         twin: &View,
         kind: ResourceType,
     ) -> Option<u32> {
-        let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, twin) {
-            self.held.push(HeldResource(resource));
-        }
+        let index = self.single_view(heap_key, host, twin)?;
         readable(list, kind, view, None);
         crate::halves::add(crate::halves::N::Twins, 1);
         Some(index)
@@ -7815,7 +7937,7 @@ impl State {
         if let Some(&index) = self.list_views.get(&(heap_key, 0)) {
             return Some(index);
         }
-        let index = self.single(heap_key, host)?;
+        let index = self.single(heap_key, host, Some(0))?;
         host.null_raw_at(index);
         self.list_views.insert((heap_key, 0), index);
         Some(index)
@@ -7823,17 +7945,25 @@ impl State {
 
     /// A single dynamic slot of the view heap `heap_key`
     /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
-    /// list's other dynamic slots until its submission has run.
-    fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
+    /// list's other dynamic slots until its submission has run. `class`: the shift class its number
+    /// must say (`crate::descriptor::stage::class`; none: any).
+    fn single(
+        &mut self,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        class: Option<u32>,
+    ) -> Option<u32> {
         if self.singles.0 != heap_key {
             self.singles = (heap_key, Vec::new());
         }
-        if let Some(index) = self.singles.1.pop() {
-            return Some(index);
+        let fits = |i: &u32| class.is_none_or(|c| crate::descriptor::stage::class(*i) == c);
+        if let Some(at) = self.singles.1.iter().rposition(fits) {
+            return Some(self.singles.1.remove(at));
         }
+        // (Four in a row have one of each class.)
         let (first, n) = match host.dynamic(SINGLES_AT_ONCE) {
             Some(first) => (first, SINGLES_AT_ONCE),
-            None => (host.dynamic(1)?, 1),
+            None => (host.dynamic(4)?, 4),
         };
         self.dynamic.push((heap_key, first, n));
         #[cfg(feature = "diagnostics")]
@@ -7841,8 +7971,30 @@ impl State {
             crate::descriptor::host::drawstat::LIST_SINGLES,
             u64::from(n),
         );
-        self.singles.1.extend((first + 1..first + n).rev());
-        Some(first)
+        self.singles.1.extend((first..first + n).rev());
+        let at = self.singles.1.iter().rposition(fits)?;
+        Some(self.singles.1.remove(at))
+    }
+
+    /// `view` made at a single slot ([`Self::single`]) a list may name it by: one whose number says the
+    /// bytes its raw view begins early by (`crate::descriptor::stage::fits_shift`). Its resource is held.
+    fn single_view(
+        &mut self,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        view: &View,
+    ) -> Option<u32> {
+        use crate::descriptor::stage;
+        let mut index = self.single(heap_key, host, stage::shift_class(view))?;
+        let (mut resource, shift) = host.make_held(index, view);
+        if !stage::fits_shift(view, index, shift) {
+            index = self.single(heap_key, host, Some(shift / 4))?;
+            resource = host.make_held(index, view).0;
+        }
+        if let Some(resource) = resource {
+            self.held.push(HeldResource(resource));
+        }
+        Some(index)
     }
 
     /// The first draws, at debug level: what they bind and read

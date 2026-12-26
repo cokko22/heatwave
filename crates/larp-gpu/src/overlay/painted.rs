@@ -39,6 +39,9 @@ struct Recorder {
     minute: VecDeque<(f64, f32)>,
     /// The presents' count and the time at the last paint, and the title's frames since.
     counts: (u64, f64, u32),
+    /// All presents Windows was given by the last paint, where another program adds to ours
+    /// (`crate::truepresents`).
+    all: Option<u64>,
     last_paint: f64,
     /// When the last frame was noted.
     last_frame: Option<Instant>,
@@ -60,6 +63,7 @@ pub(super) fn frame(presents: u64) {
         start: Instant::now(),
         minute: VecDeque::new(),
         counts: (presents, 0.0, 0),
+        all: None,
         last_paint: -1e9,
         last_frame: None,
         to_paint: painter(),
@@ -114,7 +118,19 @@ impl Recorder {
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
         let spent: f64 = self.minute.iter().map(|f| f64::from(f.1)).sum();
         let avg_fps = if spent > 0.0 { self.minute.len() as f64 * 1000.0 / spent } else { 0.0 };
-        let (times, _, amd, streamline) = super::perf::generation();
+        let (mut times, _, amd, streamline) = super::perf::generation();
+        // Frames another program makes behind our presents (OptiScaler's): counted at Windows' own.
+        // (Not beside a generator of ours, whose presents are counted already.)
+        let mut beyond = None;
+        if times <= 1
+            && let Some(all) = crate::truepresents::count(|| Some(crate::host::host()?.queue(crate::queues::GRAPHICS).clone()))
+        {
+            let made = self.all.replace(all).map_or(0.0, |was| (all - was) as f64 / secs);
+            times = crate::truepresents::times(title, made);
+            beyond = (times > 1).then_some(made);
+        } else {
+            self.all = None;
+        }
         let (_, height) = output();
         Snapshot {
             fps: title,
@@ -131,7 +147,9 @@ impl Recorder {
             },
             generation: (times, amd),
             // (Through Streamline our presents are the title's: the generated ones are its own.)
-            screen_fps: if times > 1 && streamline {
+            screen_fps: if let Some(made) = beyond {
+                made
+            } else if times > 1 && streamline {
                 title * f64::from(times)
             } else if times > 1 {
                 screen
@@ -263,6 +281,7 @@ mod tests {
             start: Instant::now(),
             minute: (0..frames).map(|i| (i as f64, 10.0)).collect(),
             counts: (0, 0.0, 0),
+            all: None,
             last_paint: -1e9,
             last_frame: None,
             to_paint,

@@ -654,6 +654,27 @@ fn priority_mode() -> PriorityMode {
     *MODE.get_or_init(|| PriorityMode::parse(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
 }
 
+/// Both ways in one run (`LARP_PRIORITY_TURNS=1`, a measurement): 20 seconds with a translating thread above
+/// normal only while something waits for it ([`PriorityMode::Demand`]), 20 with it so all the while it
+/// translates. Two drives are never alike enough to tell a twentieth of a frame.
+static ALL_ABOVE: AtomicBool = AtomicBool::new(false);
+/// The frame lines ([`line`], every 5 seconds) of a turn.
+const TURN_LINES: u64 = 4;
+
+/// With the frame lines: which way the time up to this one went; the next turn begins behind it.
+fn turn_line() -> Option<&'static str> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    if !*ON.get_or_init(|| std::env::var("LARP_PRIORITY_TURNS").as_deref().map(str::trim) == Ok("1")) {
+        return None;
+    }
+    let was = ALL_ABOVE.load(Relaxed);
+    if (LINES.fetch_add(1, Relaxed) + 1).is_multiple_of(TURN_LINES) {
+        ALL_ABOVE.store(!was, Relaxed);
+    }
+    Some(if was { "; TURN: above normal always" } else { "; TURN: above normal when waited for" })
+}
+
 #[inline]
 fn pack_owner(slot: usize, epoch: u64) -> u64 {
     ((slot as u64) + 1) | (epoch << 8)
@@ -1155,8 +1176,7 @@ impl Recording {
         });
         if demand_prio
             && let Some((s, ep)) = active_epoch
-            && self.required.load(Acquire)
-            && SUBMITTING.load(Acquire) != 0
+            && (ALL_ABOVE.load(Relaxed) || self.required.load(Acquire) && SUBMITTING.load(Acquire) != 0)
         {
             WORKER_SLOTS[s].boost_if_epoch(ep, true);
         }
@@ -1438,6 +1458,7 @@ fn start() {
                 loop {
                     if prio_mode == PriorityMode::Demand
                         && WORKER_SLOTS[slot].is_boosted()
+                        && !ALL_ABOVE.load(Relaxed)
                         && (!recording.required.load(Acquire) || SUBMITTING.load(Acquire) == 0)
                     {
                         WORKER_SLOTS[slot].ensure_normal();
@@ -1805,10 +1826,11 @@ pub(crate) fn line(frames: f64) -> Option<String> {
     let most = WAITED_MOST.swap(0, Relaxed) as f64 / 1e3;
     Some(format!(
         "deferred lists a frame: {lists:.1} in {submissions:.1} submissions, {not_done:.1} not translated yet when theirs came; \
-         waited {:.2} ms, {most:.1} at most at once; the ready front of a submission sent ahead {:.2} times ({:.1} lists)",
+         waited {:.2} ms, {most:.1} at most at once; the ready front of a submission sent ahead {:.2} times ({:.1} lists){}",
         us / 1e3,
         FRONTS[0].swap(0, Relaxed) as f64 / frames.max(1.0),
         FRONTS[1].swap(0, Relaxed) as f64 / frames.max(1.0),
+        turn_line().unwrap_or(""),
     ))
 }
 
@@ -1946,7 +1968,14 @@ pub(crate) fn reading(i: u32) -> Option<std::sync::RwLockReadGuard<'static, ()>>
         return None;
     }
     let lane = SHARD.get().min(lanes() - 1);
-    Some(LOCKS[i as usize % TABLES][lane].0.read().unwrap_or_else(|e| e.into_inner()))
+    let lock = &LOCKS[i as usize % TABLES][lane].0;
+    Some(match lock.try_read() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            crate::slow::part("the title rewriting a table", || lock.read().unwrap_or_else(|e| e.into_inner()))
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2678,13 +2707,22 @@ fn part_call((op, w): (u64, &[u64])) -> Option<crate::queues::PartCall> {
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
+    crate::slow::list_begins();
     let mut last = (0, crate::slow::ticks());
     let standing = crate::slow::Standing::here();
     // What stands behind each of the list's waits, if it may run on the other queue.
     // SAFETY: a list of ours, which this thread translates.
     let ahead = crate::queues::in_line() && unsafe { (*list.cast::<List>()).kind } == 2;
     let mut in_line = if ahead { crate::queues::parts_in_line(commands(stream).filter_map(part_call)) } else { Vec::new() }.into_iter();
-    for (op, w) in commands(stream) {
+    // (A recording let go of in the midst of copies on end leaves their wait unpaid: it never runs.)
+    super::OWED.with_borrow_mut(Vec::clear);
+    let mut calls_ahead = commands(stream).peekable();
+    while let Some((op, w)) = calls_ahead.next() {
+        if op == Plain::COPY_BUFFER as u64 {
+            // (With draws gathered the calls are made in another order.)
+            let follows = calls_ahead.peek().is_some_and(|n| n.0 == Plain::COPY_BUFFER as u64);
+            super::COPY_FOLLOWS.set(follows && !skip && !super::gather::on());
+        }
         if ahead && (op == Plain::WAIT_VALUE as u64 || op == Plain::WAIT_VALUE64 as u64) {
             super::NEXT_IN_LINE.set(in_line.next().unwrap_or(false));
         }

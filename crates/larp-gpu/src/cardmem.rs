@@ -257,7 +257,61 @@ fn look() -> (Option<Figures>, u64) {
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().0
+    let f = look().0;
+    if let Some(f) = f {
+        reserve(f);
+    }
+    f
+}
+
+/// A discrete card has more than this of its own (an integrated one names a few hundred MB).
+const DISCRETE_LEAST: u64 = 3 << 30;
+/// How often the reservation is looked at, in microseconds, and the change that sets it again.
+const RESERVE_EVERY_US: u64 = 1_000_000;
+const RESERVE_STEP: u64 = 32 << 20;
+
+/// `LARP_VRAM_RESERVE` (`0` off): on a card under 10 GiB the process asks the system to keep its
+/// card memory, up to the layer's budget, as its own (`SetVideoMemoryReservation`, after
+/// larpcity/larp, where it is opt-in). It gives no memory: what is under the reservation is the last
+/// the system moves to the PC's memory when other programs want the card.
+fn reserves(asked: Option<&str>, card: u64) -> bool {
+    !matches!(asked.map(str::trim), Some("0" | "off" | "false")) && (DISCRETE_LEAST..10 << 30).contains(&card)
+}
+
+/// What to reserve: the `budget`, at most the `most` the system says can be reserved in all; `None`
+/// where that is within [`RESERVE_STEP`] of what is held (`now`).
+fn reservation(budget: u64, most: u64, now: u64) -> Option<u64> {
+    let to = budget.min(most);
+    (to.abs_diff(now) >= RESERVE_STEP).then_some(to)
+}
+
+/// The reservation, looked at once in [`RESERVE_EVERY_US`], with no lock held; not asked again after a
+/// refusal.
+fn reserve(f: Figures) {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let (now, next) = (crate::host::now_us(), NEXT.load(Relaxed));
+    if now < next || NEXT.compare_exchange(next, now + RESERVE_EVERY_US, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    if f.budget == 0 || !*ON.get_or_init(|| reserves(std::env::var("LARP_VRAM_RESERVE").ok().as_deref(), host.adapter_memory())) {
+        return;
+    }
+    let Some([[_, _, most, held], _]) = host.video_memory_groups() else { return };
+    let Some(to) = reservation(f.budget, most, held) else { return };
+    let made = host.reserve_video_memory(to);
+    if made.is_err() {
+        NEXT.store(u64::MAX, Relaxed);
+    }
+    tracing::info!(
+        reserved_mb = to >> 20,
+        before_mb = held >> 20,
+        most_mb = most >> 20,
+        budget_mb = f.budget >> 20,
+        error = ?made.err(),
+        "card memory: kept for the game before other programs (LARP_VRAM_RESERVE=0 off)"
+    );
 }
 
 /// What the streamed textures' heaps keep free as a matter of course.
@@ -673,5 +727,40 @@ mod tests {
         for auto in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
             assert_eq!(parse_alias_share_override(auto.map(OsStr::new)), None, "{auto:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    use super::*;
+
+    #[test]
+    fn a_small_card_of_its_own_is_reserved_up_to_what_the_system_allows() {
+        const MIB: u64 = 1 << 20;
+        assert!(reserves(None, 8146 * MIB) && reserves(Some("1"), 8146 * MIB));
+        assert!(!reserves(Some(" 0 "), 8146 * MIB));
+        assert!(!reserves(None, 512 * MIB), "an integrated card");
+        assert!(!reserves(None, 12 << 30) && !reserves(None, 0));
+        assert_eq!(reservation(6884 * MIB, 3700 * MIB, 0), Some(3700 * MIB));
+        assert_eq!(reservation(6884 * MIB, 7500 * MIB, 0), Some(6884 * MIB));
+        assert_eq!(reservation(6884 * MIB, 7500 * MIB, 6870 * MIB), None);
+        assert_eq!(reservation(6884 * MIB, 7500 * MIB, 7378 * MIB), Some(6884 * MIB));
+        assert_eq!(reservation(6884 * MIB, 0, 0), None);
+    }
+
+    #[test]
+    #[ignore = "needs a card"]
+    fn the_system_keeps_what_is_asked_and_takes_it_back() {
+        let host = crate::host::host().expect("a device");
+        let of = || host.video_memory_groups().expect("figures")[0];
+        let [budget, used, most, before] = of();
+        println!("budget {} MB, used {}, can be reserved {}, reserved {}", budget >> 20, used >> 20, most >> 20, before >> 20);
+        let to = reservation(budget, most, before).expect("something to reserve");
+        host.reserve_video_memory(to).unwrap();
+        let [after, _, most, held] = of();
+        println!("asked {} MB: held {}, budget now {}, can be reserved {}", to >> 20, held >> 20, after >> 20, most >> 20);
+        assert_eq!(held, to);
+        host.reserve_video_memory(0).unwrap();
+        assert_eq!(of()[3], 0);
     }
 }

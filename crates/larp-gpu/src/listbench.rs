@@ -1350,3 +1350,483 @@ fn small_jobs_of_many_programs_in_a_row() {
         }
     }
 }
+
+/// A frame of the title at 60: its first half is drawing, held up by the triangles with the card a quarter
+/// full; its second half is rays and light, a hundred jobs that wait for each other with the triangle units
+/// idle (9 and 12 ms of a 21.7 ms frame on an RX 6650 XT, 2026-12-25). What a frame takes with the second half
+/// behind its own first half, and beside the first half of the frame after it, on the compute queue: the same
+/// work in the same order for each frame's data, a frame later on the screen.
+#[test]
+#[ignore = "a measurement on the card"]
+fn the_second_half_of_a_frame_beside_the_first_of_the_next() {
+    const FRAMES: u64 = 14;
+    const JOBS: u32 = 100;
+    // WALK steps of a walk through 128 MB, each step's address read from memory as a ray's next node is, and
+    // MATHS operations for each.
+    const RAYS: &str = "cbuffer C : register(b0) { uint n; }; ByteAddressBuffer m : register(t0); RWByteAddressBuffer o : register(u0);
+[numthreads(64, 1, 1)] void main(uint3 i : SV_DispatchThreadID) {
+    uint a = (i.x * 2654435761u + n * 40503u) & 0x7FFFFF0u; float4 f = i.x;
+    [loop] for (uint k = 0; k < WALK; k++) { uint4 v = m.Load4(a); a = (v.x ^ (a * 1664525u + 1013904223u + k)) & 0x7FFFFF0u;
+        [loop] for (uint j = 0; j < MATHS; j++) f = mad(f, 1.0001, float4(v & 255)); }
+    if (f.x + a == 1) o.Store(0, 1); }";
+    let host = crate::host::host().expect("a device");
+    let device = &host.device;
+    // SAFETY: plain D3D12 calls on objects of the test's, waited for before they go.
+    unsafe {
+        let kinds = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE];
+        let queues = kinds.map(|k| {
+            device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC { Type: k, ..Default::default() }).unwrap()
+        });
+        let fences = kinds.map(|_| device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).unwrap());
+        let gate: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let scene = Scene::new(device);
+        let memory = host.uav_buffer(crate::hostmem::Pool::Bind, 128 << 20).unwrap();
+        let out = host.uav_buffer(crate::hostmem::Pool::Bind, 65536).unwrap();
+        let root = crate::host::root_signature_from_params(
+            device,
+            &[
+                crate::host::root_param_constants(0, 1),
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            ],
+        )
+        .unwrap();
+        let program = |walk: u32, maths: u32| -> ID3D12PipelineState {
+            let source = RAYS.replace("WALK", &walk.to_string()).replace("MATHS", &maths.to_string());
+            let code = crate::host::compile(&source, s!("main"), s!("cs_5_1")).unwrap();
+            device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        let rays = |l: &ID3D12GraphicsCommandList, pso: &ID3D12PipelineState, groups: u32| {
+            l.SetComputeRootSignature(&root);
+            l.SetPipelineState(pso);
+            l.SetComputeRootShaderResourceView(1, memory.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+            let wait = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+            for n in 0..JOBS {
+                l.SetComputeRoot32BitConstant(0, n, 0);
+                l.Dispatch(groups, 1, 1);
+                l.ResourceBarrier(&[wait.clone()]);
+            }
+        };
+        let mut values = [0u64; 2];
+        let mut opened = 0;
+        // The milliseconds a frame takes: `draws` draws, the jobs behind them, or beside the next frame's.
+        let mut run = |draws: u32, jobs: Option<(&ID3D12PipelineState, u32)>, beside: bool| {
+            let mut kept = Vec::new();
+            opened += 1;
+            for q in &queues {
+                q.Wait(&gate, opened).unwrap();
+            }
+            let start = values[1];
+            for n in 0..FRAMES {
+                let list = |k: usize| {
+                    let a: ID3D12CommandAllocator = device.CreateCommandAllocator(kinds[k]).unwrap();
+                    let l: ID3D12GraphicsCommandList = device.CreateCommandList(0, kinds[k], &a, None).unwrap();
+                    (a, l)
+                };
+                let g = list(0);
+                if draws > 0 {
+                    scene.draw(&g.1, true, 0, draws);
+                }
+                if let Some((pso, groups)) = jobs.filter(|_| !beside) {
+                    rays(&g.1, pso, groups);
+                }
+                g.1.Close().unwrap();
+                // (No more than one frame's second half is ever outstanding.)
+                if beside && n > 1 {
+                    queues[0].Wait(&fences[1], start + n - 1).unwrap();
+                }
+                queues[0].ExecuteCommandLists(&[Some(g.1.cast().unwrap())]);
+                values[0] += 1;
+                queues[0].Signal(&fences[0], values[0]).unwrap();
+                kept.push(g);
+                if let Some((pso, groups)) = jobs.filter(|_| beside) {
+                    let c = list(1);
+                    rays(&c.1, pso, groups);
+                    c.1.Close().unwrap();
+                    queues[1].Wait(&fences[0], values[0]).unwrap();
+                    queues[1].ExecuteCommandLists(&[Some(c.1.cast().unwrap())]);
+                    values[1] += 1;
+                    queues[1].Signal(&fences[1], values[1]).unwrap();
+                    kept.push(c);
+                }
+            }
+            let began = std::time::Instant::now();
+            gate.Signal(opened).unwrap();
+            for k in 0..2 {
+                fences[k].SetEventOnCompletion(values[k], windows::Win32::Foundation::HANDLE::default()).unwrap();
+            }
+            device.GetDeviceRemovedReason().unwrap();
+            began.elapsed().as_secs_f64() * 1e3 / FRAMES as f64
+        };
+        // Loads brought to the title's two lengths first.
+        let mut fit = |goal: f64, mut size: u32, of: &mut dyn FnMut(u32) -> f64| {
+            for _ in 0..3 {
+                size = ((f64::from(size) * goal / of(size)).round() as u32).max(1);
+            }
+            size
+        };
+        for (shown, what) in [(8, "triangles only"), (320, "triangles and some pixels"), (1280, "many pixels")] {
+            SHOWN.store(shown, std::sync::atomic::Ordering::Relaxed);
+            let draws = fit(9.0, 40_000, &mut |d| run(d, None, false));
+            // (A wave of 64 threads a group: 512 of them fill the card's 32 units.)
+            for (groups, maths, kind) in
+                [(120, 0, "walks, a quarter full"), (240, 0, "walks, half full"), (240, 24, "walks and maths, half full"), (512, 24, "walks and maths, full"), (240, 200, "maths, half full")]
+            {
+                let walk = fit(12.0, 64, &mut |w| run(0, Some((&program(w, maths), groups)), false));
+                let pso = program(walk, maths);
+                let mut t = [const { Vec::new() }; 4];
+                for _ in 0..3 {
+                    t[0].push(run(draws, None, false));
+                    t[1].push(run(0, Some((&pso, groups)), false));
+                    t[2].push(run(draws, Some((&pso, groups)), false));
+                    t[3].push(run(draws, Some((&pso, groups)), true));
+                }
+                let [first, second, behind, next] = t.map(|mut v| {
+                    v.sort_by(f64::total_cmp);
+                    v[v.len() / 2]
+                });
+                println!(
+                    "{what:26} + {kind:27}: {first:5.2} and {second:5.2} ms; one behind the other {behind:5.2}, beside the next frame {next:5.2}: saves {:5.2} ms",
+                    behind - next
+                );
+            }
+        }
+    }
+}
+
+/// The same with a frame in three stages, as the PS5 Pro settings need it (their second half alone is longer than
+/// 16.7 ms): drawing on the graphics queue, rays and light on a compute queue, what follows them on another; each
+/// stage behind the stage before it of its own frame and behind the same stage of the frame before.
+/// `LARP_STAGES=11,9,8`: the stages' lengths alone, ms.
+#[test]
+#[ignore = "a measurement on the card"]
+fn three_stages_of_three_frames_at_once() {
+    const FRAMES: usize = 16;
+    const JOBS: u32 = 60;
+    const JOB: &str = "cbuffer C : register(b0) { uint n; }; ByteAddressBuffer m : register(t0); RWByteAddressBuffer o : register(u0);
+[numthreads(64, 1, 1)] void main(uint3 i : SV_DispatchThreadID) {
+    uint a = (i.x * 2654435761u + n * 40503u) & 0x7FFFFF0u; float4 f = i.x;
+    [loop] for (uint k = 0; k < WALK; k++) { uint4 v = m.Load4(a); a = (v.x ^ (a * 1664525u + 1013904223u + k)) & 0x7FFFFF0u;
+        [loop] for (uint j = 0; j < 24; j++) f = mad(f, 1.0001, float4(v & 255)); }
+    if (f.x + a == 1) o.Store(0, 1); }";
+    let asked = std::env::var("LARP_STAGES").unwrap_or_else(|_| "11,9,8".into());
+    let goals: Vec<f64> = asked.split(',').map(|v| v.trim().parse().unwrap()).collect();
+    let host = crate::host::host().expect("a device");
+    let device = &host.device;
+    // SAFETY: plain D3D12 calls on objects of the test's, waited for before they go.
+    unsafe {
+        let kinds = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COMPUTE];
+        let queues = kinds.map(|k| device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC { Type: k, ..Default::default() }).unwrap());
+        let fences = kinds.map(|_| device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).unwrap());
+        let gate: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let scene = Scene::new(device);
+        let memory = host.uav_buffer(crate::hostmem::Pool::Bind, 128 << 20).unwrap();
+        let out = host.uav_buffer(crate::hostmem::Pool::Bind, 65536).unwrap();
+        let params = [
+            crate::host::root_param_constants(0, 1),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ];
+        let root = crate::host::root_signature_from_params(device, &params).unwrap();
+        let program = |walk: u32| -> ID3D12PipelineState {
+            let code = crate::host::compile(&JOB.replace("WALK", &walk.to_string()), s!("main"), s!("cs_5_1")).unwrap();
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            device.CreateComputePipelineState(&desc).unwrap()
+        };
+        let mut opened = 0;
+        let mut values = [0u64; 3];
+        // The milliseconds a frame takes; `queue_of` the queue of each stage; no work for a stage without a program.
+        // Second: the longest step from one frame's end to the next's, by the clock the
+        // processor waits on.
+        let mut run = |draws: u32, jobs: [Option<&ID3D12PipelineState>; 2], groups: u32, queue_of: [usize; 3]| {
+            let mut kept = Vec::new();
+            opened += 1;
+            for q in &queues {
+                q.Wait(&gate, opened).unwrap();
+            }
+            let mut ends: Vec<(usize, u64)> = Vec::new();
+            let mut last: Vec<Vec<(usize, u64)>> = Vec::new();
+            for n in 0..FRAMES {
+                let mut mine = Vec::new();
+                for stage in 0..3 {
+                    let q = queue_of[stage];
+                    if stage > 0 && jobs[stage - 1].is_none() || stage == 0 && draws == 0 {
+                        continue;
+                    }
+                    let a: ID3D12CommandAllocator = device.CreateCommandAllocator(kinds[q]).unwrap();
+                    let l: ID3D12GraphicsCommandList = device.CreateCommandList(0, kinds[q], &a, None).unwrap();
+                    if stage == 0 {
+                        scene.draw(&l, true, 0, draws);
+                    } else {
+                        l.SetComputeRootSignature(&root);
+                        l.SetPipelineState(jobs[stage - 1].unwrap());
+                        l.SetComputeRootShaderResourceView(1, memory.GetGPUVirtualAddress());
+                        l.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+                        let wait = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+                        for n in 0..JOBS {
+                            l.SetComputeRoot32BitConstant(0, n, 0);
+                            l.Dispatch(groups, 1, 1);
+                            l.ResourceBarrier(&[wait.clone()]);
+                        }
+                    }
+                    l.Close().unwrap();
+                    if let Some(&(before, value)) = mine.last()
+                        && before != q
+                    {
+                        queues[q].Wait(&fences[before], value).unwrap();
+                    }
+                    // Three frames at once and no more: the drawing waits for the end of the third before.
+                    if stage == 0 && n >= 3 {
+                        let &(before, value): &(usize, u64) = last[n - 3].last().unwrap();
+                        if before != q {
+                            queues[q].Wait(&fences[before], value).unwrap();
+                        }
+                    }
+                    queues[q].ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+                    values[q] += 1;
+                    queues[q].Signal(&fences[q], values[q]).unwrap();
+                    mine.push((q, values[q]));
+                    kept.push((a, l));
+                }
+                ends.push(*mine.last().unwrap());
+                last.push(mine);
+            }
+            let began = std::time::Instant::now();
+            gate.Signal(opened).unwrap();
+            let at: Vec<f64> = ends
+                .iter()
+                .map(|&(q, v)| {
+                    fences[q].SetEventOnCompletion(v, windows::Win32::Foundation::HANDLE::default()).unwrap();
+                    began.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            for k in 0..3 {
+                fences[k].SetEventOnCompletion(values[k], windows::Win32::Foundation::HANDLE::default()).unwrap();
+            }
+            device.GetDeviceRemovedReason().unwrap();
+            // The steady middle: the first three fill the stages.
+            let steps: Vec<f64> = at[3..FRAMES - 1].windows(2).map(|w| w[1] - w[0]).collect();
+            (steps.iter().sum::<f64>() / steps.len() as f64, steps.iter().copied().fold(0.0, f64::max))
+        };
+        let fit = |goal: f64, mut size: u32, of: &mut dyn FnMut(u32) -> f64| {
+            for _ in 0..3 {
+                size = ((f64::from(size) * goal / of(size)).round() as u32).max(1);
+            }
+            size
+        };
+        for (shown, what) in [(8, "triangles only"), (320, "some pixels")] {
+            SHOWN.store(shown, std::sync::atomic::Ordering::Relaxed);
+            let draws = fit(goals[0], 40_000, &mut |d| run(d, [None; 2], 1, [0; 3]).0);
+            for (groups, full) in [(120, "a quarter full"), (240, "half full"), (360, "70% full")] {
+                let walks = [1, 2].map(|k| fit(goals[k], 24, &mut |w| run(0, [Some(&program(w)), None], groups, [0; 3]).0));
+                let p = walks.map(program);
+                let jobs = [Some(&p[0]), Some(&p[1])];
+                let ways = [[0, 0, 0], [0, 1, 1], [0, 1, 2]];
+                let mut t = [const { Vec::new() }; 3];
+                for _ in 0..3 {
+                    for (k, way) in ways.into_iter().enumerate() {
+                        t[k].push(run(draws, jobs, groups, way));
+                    }
+                }
+                let [one, two, three] = t.map(|mut v| {
+                    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    v[1]
+                });
+                println!(
+                    "{what:14} + jobs {full:14}: in a row {:5.2} ms | two halves at once {:5.2} (longest {:5.2}) | three stages at once {:5.2} (longest {:5.2})",
+                    one.0, two.0, two.1, three.0, three.1
+                );
+            }
+        }
+    }
+}
+
+/// What a wait between small jobs costs by the stages it names, with nothing else on the card and with a draw
+/// still running ahead of them: the title names every shader stage where only compute work stands on both sides
+/// (304 of 701 waits of a PS5 Pro frame, 2026-12-26).
+#[test]
+#[ignore = "a measurement on the card"]
+fn what_a_wait_costs_by_its_stages() {
+    const JOBS: u32 = 300;
+    const JOB: &str = "RWByteAddressBuffer o : register(u0); [numthreads(64, 1, 1)] void main(uint3 i : SV_DispatchThreadID) { o.Store(i.x * 4, o.Load(i.x * 4) + 1); }";
+    let host = crate::host::host().expect("a device");
+    let device = &host.device;
+    // SAFETY: plain D3D12 calls on objects of the test's, waited for before they go.
+    unsafe {
+        let queue: ID3D12CommandQueue =
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let hz = queue.GetTimestampFrequency().unwrap() as f64;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let scene = Scene::new(device);
+        SHOWN.store(320, std::sync::atomic::Ordering::Relaxed);
+        let out = host.uav_buffer(crate::hostmem::Pool::Bind, 65536).unwrap();
+        let (read, data) = host.shared_buffer(crate::hostmem::Pool::ReadBack, 4096).unwrap();
+        let root = crate::host::root_signature_from_params(device, &[crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)]).unwrap();
+        let code = crate::host::compile(JOB, s!("main"), s!("cs_5_1")).unwrap();
+        let pso: ID3D12PipelineState = device
+            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            })
+            .unwrap();
+        let mut queries: Option<ID3D12QueryHeap> = None;
+        device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut queries).unwrap();
+        let queries = queries.unwrap();
+        let uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        let (all, shading, compute) = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        let mut turn = 0;
+        for draws in [0u32, 6_000] {
+            for (name, sync) in [("no wait", None), ("everything", Some(all)), ("all shader stages", Some(shading)), ("compute alone", Some(compute))] {
+                let mut took: Vec<f64> = (0..15)
+                    .map(|_| {
+                        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                        let list: ID3D12GraphicsCommandList7 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                        list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                        if draws > 0 {
+                            scene.draw(&list.cast().unwrap(), true, 0, draws);
+                        }
+                        list.SetComputeRootSignature(&root);
+                        list.SetPipelineState(&pso);
+                        list.SetComputeRootUnorderedAccessView(0, out.GetGPUVirtualAddress());
+                        for _ in 0..JOBS {
+                            list.Dispatch(8, 1, 1);
+                            if let Some(sync) = sync {
+                                let wait = D3D12_GLOBAL_BARRIER { SyncBefore: sync, SyncAfter: sync, AccessBefore: uav, AccessAfter: uav };
+                                list.Barrier(&[D3D12_BARRIER_GROUP {
+                                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                                    NumBarriers: 1,
+                                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &wait },
+                                }]);
+                            }
+                        }
+                        list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                        list.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &read, 0);
+                        list.Close().unwrap();
+                        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                        turn += 1;
+                        queue.Signal(&fence, turn).unwrap();
+                        fence.SetEventOnCompletion(turn, windows::Win32::Foundation::HANDLE::default()).unwrap();
+                        let [from, to] = data.cast::<[u64; 2]>().read_volatile();
+                        to.saturating_sub(from) as f64 * 1e6 / hz
+                    })
+                    .collect();
+                device.GetDeviceRemovedReason().unwrap();
+                took.sort_by(f64::total_cmp);
+                println!("{draws:5} draws ahead, {JOBS} jobs, {name:<18} {:8.1} us (least {:.1})", took[7], took[0]);
+            }
+        }
+    }
+}
+
+/// What another root signature costs beside another program alone: 2,000 small jobs of two programs in turn, with
+/// one signature for both (only what changed is sent), and with one each that differ by a constant more (all is
+/// sent again, as the layer does), on the card and in recording.
+#[test]
+#[ignore = "a measurement on the card"]
+fn what_another_root_signature_costs() {
+    const JOBS: u32 = 2000;
+    const JOB: &str = "cbuffer C : register(b0) { uint4 c[6]; }; cbuffer D : register(b1) { uint4 d; }; ByteAddressBuffer a : register(t0); ByteAddressBuffer b : register(t1);
+RWByteAddressBuffer o : register(u0); [numthreads(64, 1, 1)] void main(uint3 i : SV_DispatchThreadID) { uint v = a.Load(i.x * 4) + b.Load(i.x * 4) + c[i.x & 3].x + d.y; if (v == SALT) o.Store(i.x * 4, v); }";
+    let host = crate::host::host().expect("a device");
+    let device = &host.device;
+    // SAFETY: plain D3D12 calls on objects of the test's, waited for before they go.
+    unsafe {
+        let queue: ID3D12CommandQueue =
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let hz = queue.GetTimestampFrequency().unwrap() as f64;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let buffers = [0; 4].map(|_| host.uav_buffer(crate::hostmem::Pool::Bind, 65536).unwrap());
+        let (read, data) = host.shared_buffer(crate::hostmem::Pool::ReadBack, 4096).unwrap();
+        let root = |constants: u32| {
+            crate::host::root_signature_from_params(
+                device,
+                &[
+                    crate::host::root_param_constants(0, constants),
+                    crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 1),
+                    crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+                    crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+                    crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                ],
+            )
+            .unwrap()
+        };
+        let roots = [root(24), root(25)];
+        let pso = |salt: u32, root: &ID3D12RootSignature| -> ID3D12PipelineState {
+            let code = crate::host::compile(&JOB.replace("SALT", &salt.to_string()), s!("main"), s!("cs_5_1")).unwrap();
+            device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        let one = [pso(77, &roots[0]), pso(78, &roots[0])];
+        let two = [pso(77, &roots[0]), pso(78, &roots[1])];
+        let mut queries: Option<ID3D12QueryHeap> = None;
+        device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut queries).unwrap();
+        let queries = queries.unwrap();
+        let at = buffers.each_ref().map(|b| b.GetGPUVirtualAddress());
+        let mut turn = 0;
+        for (name, psos, ways) in [
+            ("one program, one signature", [&one[0], &one[0]], 0),
+            ("two programs, one signature", [&one[0], &one[1]], 0),
+            ("two programs, one signature, all sent again", [&one[0], &one[1]], 1),
+            ("two programs, a signature each", [&two[0], &two[1]], 2),
+        ] {
+            let mut took: Vec<(f64, f64)> = (0..15)
+                .map(|_| {
+                    let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                    let began = std::time::Instant::now();
+                    list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                    let values = [3u32; 24];
+                    for n in 0..JOBS {
+                        let k = (n & 1) as usize;
+                        if n == 0 || ways == 2 {
+                            list.SetComputeRootSignature(&roots[if ways == 2 { k } else { 0 }]);
+                        }
+                        list.SetPipelineState(psos[k]);
+                        if n == 0 || ways > 0 {
+                            list.SetComputeRoot32BitConstants(0, 24, values.as_ptr().cast(), 0);
+                            list.SetComputeRootConstantBufferView(1, at[0]);
+                            list.SetComputeRootShaderResourceView(2, at[1]);
+                            list.SetComputeRootShaderResourceView(3, at[2]);
+                            list.SetComputeRootUnorderedAccessView(4, at[3]);
+                        }
+                        // (What changes from job to job in any case: one constant.)
+                        list.SetComputeRoot32BitConstant(0, n, 5);
+                        list.Dispatch(1, 1, 1);
+                    }
+                    list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                    list.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &read, 0);
+                    let recorded = began.elapsed().as_secs_f64() * 1e6;
+                    list.Close().unwrap();
+                    queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+                    turn += 1;
+                    queue.Signal(&fence, turn).unwrap();
+                    fence.SetEventOnCompletion(turn, windows::Win32::Foundation::HANDLE::default()).unwrap();
+                    let [from, to] = data.cast::<[u64; 2]>().read_volatile();
+                    (to.saturating_sub(from) as f64 * 1e6 / hz, recorded)
+                })
+                .collect();
+            device.GetDeviceRemovedReason().unwrap();
+            took.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut cpu: Vec<f64> = took.iter().map(|t| t.1).collect();
+            cpu.sort_by(f64::total_cmp);
+            println!("{name:<46} card {:7.1} us (least {:.1}), recording {:7.1} us", took[7].0, took[0].0, cpu[7]);
+        }
+    }
+}

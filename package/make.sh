@@ -25,14 +25,9 @@ cp crates/larp-gpu/d3d12ma/LICENSE.txt "$H/licenses/D3D12MemoryAllocator.txt"
 cp crates/larp-gpu/d3d12ma/NOTICES.txt "$H/licenses/D3D12MemoryAllocator-notices.txt"
 cp crates/larp-gpu/src/nis/LICENSE.txt "$H/licenses/NVIDIA-Image-Scaling.txt"
 cp third-party/libdeflate-1.27/COPYING "$H/licenses/libdeflate.txt"
-# The source it was built from, as it is on disk (without git's history).
+# What the source is, for the check below. (It is not in the package: a zip in a zip, twice the size once. The tag
+# of the version on GitHub is the source, README.txt says where.)
 { git ls-files; git ls-files -o --exclude-standard | grep -v "^${out#./}/"; } | sort -u | while read -r f; do [ -f "$f" ] && echo "$f"; done > "$out/source.txt"
-python - "$out/source.txt" "$H/heatwave-source.zip" <<'PY'
-import sys, zipfile
-with zipfile.ZipFile(sys.argv[2], 'w', zipfile.ZIP_DEFLATED) as z:
-    for f in open(sys.argv[1], encoding='utf-8').read().split('\n'):
-        if f: z.write(f, 'heatwave-source/' + f)
-PY
 # Nothing of this PC or its user, no game file, no save.
 # (HEATWAVE_PRIVATE: more names that must not go out, as "a|b".)
 me="$(basename "$USERPROFILE")${HEATWAVE_PRIVATE:+|$HEATWAVE_PRIVATE}"

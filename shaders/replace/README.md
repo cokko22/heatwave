@@ -144,7 +144,7 @@ The layer's own registers in `space1`, bound only when the translation declares 
 | `t248`..`t251` | `RaytracingAccelerationStructure`: the host structure for the program's structure view k (`emit::sites::SLOT_RTAS`) |
 | `u252` | diagnostics builds: the ray-query comparison counters (`emit::sites::SLOT_RT_COUNTS`); a replacement that declares positions: its counters ("Ray tracing") |
 | `u248`..`u251` | a replacement that declares positions: the instance array of the top level at `t<248+k>` (`crate::rt::SLOT_INSTANCES`) |
-| `u254` | a replacement that declares positions: the pool of the triangles' positions (`crate::rt::SLOT_POOL`) |
+| `u255` | a replacement that declares positions: the pool of the triangles' positions (`crate::rt::SLOT_POOL`) |
 
 ### Immediate samplers: `s<n>, space0`
 
@@ -221,10 +221,13 @@ A view declared with `positions` adds to the interface:
 - `u<248+k> space1`, the instance array of the top level bound at `t<248+k>`: dword i, for `InstanceIndex` i, is the
   pool offset of the copy of the instance's bottom level, or `0xFFFFFFFF` (none: no host structure, or its copy
   refused for want of room);
-- `u254 space1`, the pool (one for all views). A copy: dword 0 the geometries G, dwords 1 to G the first triangle
-  of each geometry, dword G + 1 the triangles; from byte 4 (G + 2) 36 bytes a triangle, for primitive p of
-  geometry g at `4 (G + 2) + 36 (first[g] + p)`: its three vertices' `float3` in the order of the triangle's
-  indices, after the geometry's Transform3x4 (the bottom level's space, as `ObjectToWorld3x4` takes it). The
+- `u255 space1`, the pool (one for all views). A copy: dword 0 the geometries G, dwords 1 to G the first triangle
+  of each geometry, dword G + 1 the triangles, then a dword a geometry (dword G + 2 + g), where its data starts in
+  the copy (its bits 2 and up; bit 0 the form). Bit 0 clear: 36 bytes a triangle, its three vertices' `float3`. Bit 0
+  set: three 16-bit indices a triangle, all of them on 4 bytes, then the geometry's vertices' `float3`, each once.
+  The corners are in the order of the triangle's indices, the positions after the geometry's Transform3x4 (the
+  bottom level's space, as `ObjectToWorld3x4` takes it). Read it by `rt_triangle` of a replacement here, which gives
+  the addresses of the three vertices. The
   vertices are decoded as D3D12 reads the build's format (a two-component format's z 0);
 - `u252 space1`, the counters: the replacement may add to the 16 dwords from byte 34000
   (`crate::rt::POSITION_COUNTS_AT`): per block b (0 to 3) at dword 3b lanes at its position test, 3b + 1 lanes
@@ -238,7 +241,7 @@ header (G, and first[g + 1] - first[g] triangles in geometry g). The arrays and 
 and bottom level the dispatch is bound to were built.
 
 A container that reads them but whose `.views` does not declare `positions` is refused at its program's first
-use: it binds `u254`, which the host does not declare.
+use: it binds `u255`, which the host does not declare.
 
 ## A program that does not translate
 
@@ -301,7 +304,7 @@ their translated shaders until a matching wide build is available.
   declaration refused.
 - `shader replaced` per program: hash, stage, file, size, `blake3` (of the bytes used), `vkd3d_hash` (the
   name of vkd3d-proton's dumps), `digest` kept or set, `structure_views` declared (`t<248+k>=<root
-  parameter>/<dword>`, `+positions(u<248+k>,u254)` for one declared with positions),
+  parameter>/<dword>`, `+positions(u<248+k>,u255)` for one declared with positions),
   `positions` (whether the container reads the pool), `heap_structures` (a `heap` line), and the interface with
   them.
 - `shader does not translate: its replacement's interface is made from the console layout and its .interface

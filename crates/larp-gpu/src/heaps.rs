@@ -234,7 +234,7 @@ fn heap_size(kind: Kind, len: u64, small: bool) -> u64 {
             _ => HEAP,
         }
     } else if small && kind == Kind::CardTiles && len <= TILE_HEAP && tile_heaps() {
-        TILE_HEAP
+        if len <= TILE_HEAP_SMALL { TILE_HEAP_SMALL } else { TILE_HEAP }
     } else if small && kind == Kind::CardTilesPinned && len <= PINNED_HEAP_SMALL && tile_heaps() {
         PINNED_HEAP_SMALL
     } else if small && matches!(kind, Kind::Card | Kind::CardScratch) {
@@ -253,6 +253,8 @@ fn heap_size(kind: Kind, len: u64, small: bool) -> u64 {
 /// 1,328 free beside chunks still taken (2026-12-23); of one, a heap is taken whole or free, and
 /// what stands free is the spares ([`spares`]).
 const TILE_HEAP: u64 = 4 << 20;
+/// The same for a small card's chunks (`crate::pieces::chunk`).
+const TILE_HEAP_SMALL: u64 = 2 << 20;
 
 fn tile_heaps() -> bool {
     static ON: std::sync::LazyLock<bool> =
@@ -290,6 +292,13 @@ mod size_tests {
     use super::*;
 
     #[test]
+    fn a_heap_filled_every_frame_is_not_let_go() {
+        // Emptied a frame ago, and just now by a clock read before it: it stays.
+        assert!(!unused(1_000_000, 1_030_000) && !unused(1_000_000, 999_000));
+        assert!(!unused(1_000_000, 2_999_999) && unused(1_000_000, 3_000_000));
+    }
+
+    #[test]
     fn packed_copy_heaps_fit_64_kib_copies_and_keep_the_read_guard() {
         assert_eq!(sizes(Kind::CardPackedCopies), (4 << 20, 64 << 10));
         assert_eq!(sizes(Kind::CardTilesPinned), (4 << 20, 4 << 20));
@@ -318,6 +327,7 @@ mod size_tests {
         assert_eq!(heap_size(Kind::Card, (17 << 20) + STEP, true), (17 << 20) + STEP);
         assert_eq!(heap_size(Kind::CardBrief, STEP, true), 16 << 20);
         assert_eq!(heap_size(Kind::CardTiles, 4 << 20, true), 4 << 20);
+        assert_eq!(heap_size(Kind::CardTiles, 2 << 20, true), 2 << 20);
         assert_eq!(heap_size(Kind::CardTilesPinned, 1 << 20, true), 2 << 20);
         assert_eq!(heap_size(Kind::CardTilesPinned, 4 << 20, true), 4 << 20);
         assert_eq!(heap_size(Kind::CardScratch, MOST, true), HEAP);
@@ -392,12 +402,26 @@ struct Heap {
     /// Bytes of its pieces that may never move (`crate::sparse`: ray tracing's tiles): such a
     /// heap is filled first ([`take`]), so that the others are left with pieces that move.
     pinned: u64,
+    /// When its last piece came back, in microseconds ([`crate::host::now_us`]; while it is empty).
+    emptied: u64,
 }
 
 impl Heap {
     fn empty(&self) -> bool {
         self.free_bytes == self.size
     }
+}
+
+/// How long a heap stands empty before it goes back for the card's use alone ([`trim_spares`]). One that
+/// is filled and emptied every frame, a scratch heap, went back each time it was empty and was made again
+/// a frame later as long as the use was past the target: some 19 MB a frame, 550 MB a second by the
+/// system's count, from the second the target was passed to the end of a drive, and a heap made held a
+/// recording thread for up to 6.4 ms (2026-12-26).
+const EMPTY_US: u64 = 2_000_000;
+
+/// Whether an empty heap, its last piece back at `emptied`, has stood so for [`EMPTY_US`] at `now`.
+fn unused(emptied: u64, now: u64) -> bool {
+    now.saturating_sub(emptied) >= EMPTY_US
 }
 
 #[derive(Default)]
@@ -566,6 +590,7 @@ fn take_pinned(
         free_bytes: size - len,
         size,
         pinned: if pinned { len } else { 0 },
+        emptied: 0,
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -597,11 +622,8 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
 
 /// [`put_back`] of a piece counted pinned in its heap if `pinned`.
 fn put_back_pinned(kind: usize, heap: usize, mut at: u64, mut len: u64, pinned: bool) {
-    // Past the layer's target on the card, an empty heap goes back even when
-    // it would be its kind's spare: 64 MB for each of the three card kinds.
-    // Asked only of a heap that empties (`crate::cardmem` takes no lock of
-    // ours, so asking under `POOLS` is safe).
-    let over = || Kind::of(kind).on_card() && !crate::cardmem::may_grow(0);
+    // (Past the layer's target on the card a spare goes back too, once nothing took it for a while:
+    // [`trim_spares`].)
     let fresh = Kind::of(kind).fresh();
     // A fresh copy's piece to be zeroed on the card and cut again ([`zero`]).
     let mut dirty = None;
@@ -639,8 +661,15 @@ fn put_back_pinned(kind: usize, heap: usize, mut at: u64, mut len: u64, pinned: 
                     None => others.next().is_some(),
                 }
             };
-            if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && (other_empty() || over()) {
-                pool.heaps[heap].take()
+            if pool.heaps[heap].as_ref().is_some_and(Heap::empty) {
+                if other_empty() {
+                    pool.heaps[heap].take()
+                } else {
+                    if let Some(h) = pool.heaps[heap].as_mut() {
+                        h.emptied = crate::host::now_us();
+                    }
+                    None
+                }
             } else {
                 None
             }
@@ -916,7 +945,7 @@ mod zero {
 /// A heap of `kind` taken out of its pool: counted and released (call with
 /// no lock of ours held).
 /// Once a second: while the card's use is past the layer's target, every
-/// empty heap on the card goes back, the kinds' spares too. A spare is
+/// heap on the card that stood empty for [`EMPTY_US`] goes back, the kinds' spares too. A spare is
 /// otherwise released only when a piece given back empties a heap (`put_back`),
 /// so one kept empty held its 64 MB through a whole drive over the target.
 pub(crate) fn trim_spares() {
@@ -930,6 +959,7 @@ pub(crate) fn trim_spares() {
     }
     // List scratch in the card's memory no list took for a second (no lock of ours held).
     crate::host::trim_idle_list_buffers(1_000);
+    let now = crate::host::now_us();
     let released: Vec<(usize, Heap)> = {
         let mut pools = pools();
         let mut out = Vec::new();
@@ -938,7 +968,7 @@ pub(crate) fn trim_spares() {
                 continue;
             }
             for slot in &mut pool.heaps {
-                if slot.as_ref().is_some_and(Heap::empty) {
+                if slot.as_ref().is_some_and(|h| h.empty() && unused(h.emptied, now)) {
                     out.push((kind, slot.take().expect("an empty heap")));
                 }
             }
@@ -1323,8 +1353,9 @@ pub(crate) fn free_line() -> String {
         })
         .collect();
     format!(
-        "the layer's heaps of buffers on the card: {}; fresh copies' pieces zeroed and cut again {} ({} MB)",
+        "the layer's heaps of buffers on the card: {}; let go since the start: {}; fresh copies' pieces zeroed and cut again {} ({} MB)",
         parts.join("; "),
+        COUNT[3].load(Ordering::Relaxed),
         zero::ZEROED[0].load(Ordering::Relaxed),
         zero::ZEROED[1].load(Ordering::Relaxed) >> 20
     )

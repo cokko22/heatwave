@@ -37,7 +37,7 @@
 //! The queue operations ([`send`], from `Host::submit` beside the layer's other sends, ahead of
 //! the submission's lists and under the submission lock): every taken chunk is mapped, on the
 //! graphics queue, the send marked so that every compute submission from here on goes behind
-//! it; every chunk to be unmapped is mapped to NULL there, behind every compute flight in the
+//! it; every chunk to be unmapped is mapped to the spare one of its class ([`PARK`]) there, behind every compute flight in the
 //! air, and its piece goes back once the submission has finished (`crate::host::retire`). All
 //! of a buffer's mappings go to the one queue, so they run in the order they were decided. A
 //! span taken while a list is recorded has its chunks mapped at the start of the next
@@ -82,7 +82,9 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 const IDLE_US: u64 = 2_000_000;
 
 /// [`IDLE_US`] while the card's memory is past its budget: idle chunks go back sooner,
-/// so the memory goes where it is asked for (vodka 7132b81e6, #3521).
+/// so the memory goes where it is asked for (vodka 7132b81e6, #3521). Not from the layer's
+/// target on: an 8 GB card stands past that all the time, and the mappings took 0.24 ms a
+/// frame for 0.04 (2026-12-25).
 const PRESSURE_IDLE_US: u64 = 500_000;
 
 /// How long a mapped chunk stands idle before it is unmapped now: [`PRESSURE_IDLE_US`] past
@@ -215,11 +217,37 @@ static PENDING: AtomicBool = AtomicBool::new(false);
 /// writes there and a read rounded up reads there is nobody's, as other pieces' bytes behind a
 /// piece's end are. Not for ray tracing's: a tile is not in an acceleration structure's buffer and
 /// another's at once. `LARP_PARK_CHUNKS=0`: to NULL.
-static PARK: std::sync::OnceLock<crate::heaps::Tiles> = std::sync::OnceLock::new();
+///
+/// Ray tracing's too, each class its own piece ("mapped into an ASB and a non-ASB simultaneously" is an
+/// error): its chunks went to NULL until 2026-12-25, and the graphics queue stood 10 and 18 ms in a drive
+/// within 5 ms of one that did. Nothing reads them: a chunk that goes has no user.
+static PARK: [std::sync::OnceLock<crate::heaps::Tiles>; CLASSES] = [const { std::sync::OnceLock::new() }; CLASSES];
+
+impl Class {
+    /// The largest chunk of its buffers (`crate::rt`, `crate::pieces`); a smaller one goes to its first part.
+    fn parked_chunk(self) -> u64 {
+        match self {
+            Class::Positions => 1 << 20,
+            Class::Structures => 64 << 10,
+            Class::Geometry => PARKED_CHUNK,
+        }
+    }
+
+    /// The heaps its tiles come from: geometry's tiles move; ray tracing's never do, and have heaps of
+    /// their own.
+    fn heaps(self) -> crate::heaps::Kind {
+        if self == Class::Geometry || !crate::cardmem::defrag() {
+            crate::heaps::Kind::CardTiles
+        } else {
+            crate::heaps::Kind::CardTilesPinned
+        }
+    }
+}
 
 /// Where a chunk of `chunk` bytes of a buffer of `class` goes when its memory does ([`PARK`]).
 fn parked(class: Class, chunk: u64) -> Option<(ID3D12Heap, u32)> {
-    if class != Class::Geometry || chunk != PARKED_CHUNK {
+    let park = &PARK[class as usize];
+    if chunk > class.parked_chunk() {
         return None;
     }
     static ON: std::sync::LazyLock<bool> =
@@ -227,25 +255,25 @@ fn parked(class: Class, chunk: u64) -> Option<(ID3D12Heap, u32)> {
     if !*ON {
         return None;
     }
-    if PARK.get().is_none() {
+    if park.get().is_none() {
         // (Without memory for it now, a later one asks again, a second on.)
-        static ASKED: AtomicU64 = AtomicU64::new(0);
+        static ASKED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
         let now = crate::host::now_us().max(1);
-        let asked = ASKED.load(Ordering::Relaxed);
+        let asked = ASKED[class as usize].load(Ordering::Relaxed);
         if asked != 0 && now < asked + 1_000_000 {
             return None;
         }
-        ASKED.store(now, Ordering::Relaxed);
+        ASKED[class as usize].store(now, Ordering::Relaxed);
         let tiles = crate::host::host().and_then(|h| {
-            crate::heaps::tiles(&h.device, crate::heaps::Kind::CardTiles, class.pool(), PARKED_CHUNK, true)
+            crate::heaps::tiles(&h.device, class.heaps(), class.pool(), class.parked_chunk(), true)
         });
-        tracing::info!(on = tiles.is_some(), "streamed geometry: chunks that go are mapped to one spare chunk, not to NULL (LARP_PARK_CHUNKS=0 off)");
-        let _ = PARK.set(tiles?);
+        tracing::info!(on = tiles.is_some(), class = class as usize, "reserved buffers: chunks that go are mapped to one spare chunk of their class (0 positions, 1 structures, 2 geometry), not to NULL (LARP_PARK_CHUNKS=0 off)");
+        let _ = park.set(tiles?);
     }
-    PARK.get().map(|t| (t.heap().clone(), (t.at() / TILE) as u32))
+    park.get().map(|t| (t.heap().clone(), (t.at() / TILE) as u32))
 }
 
-/// The chunk of the pieces' buffers (`crate::pieces`).
+/// The largest chunk of the pieces' buffers (`crate::pieces`); a smaller one goes to its first part.
 const PARKED_CHUNK: u64 = 4 << 20;
 
 /// Chunks of streamed geometry mapped and let go since the last line, and the microseconds spent
@@ -256,7 +284,7 @@ static SENT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub(crate) fn sent_line(frames: f64) -> Option<String> {
     let [maps, gone, us] = SENT.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
     (maps + gone > 0.0).then(|| {
-        format!("streamed geometry's chunks of 4 MB a frame: {maps:.2} mapped, {gone:.2} let go; all mappings sent in {:.2} ms", us / 1e3)
+        format!("streamed geometry's chunks of {} KB a frame: {maps:.2} mapped, {gone:.2} let go; all mappings sent in {:.2} ms", crate::pieces::chunk() >> 10, us / 1e3)
     })
 }
 
@@ -420,8 +448,7 @@ impl Sparse {
             }
             match crate::heaps::tiles(
                 &host.device,
-                // Geometry's tiles move; ray tracing's never do, and have heaps of their own.
-                if self.class == Class::Geometry || !crate::cardmem::defrag() { crate::heaps::Kind::CardTiles } else { crate::heaps::Kind::CardTilesPinned },
+                self.class.heaps(),
                 self.class.pool(),
                 self.chunk,
                 self.class != Class::Geometry,
@@ -656,8 +683,6 @@ mod moves {
     /// A heap is emptied when at most this share of it is taken (in 1/8), and the other heaps
     /// have room for its chunks in runs they fit in ([`crate::heaps::room_beside`]).
     const MOST_TAKEN_EIGHTHS: u64 = 7;
-    /// The chunk of the pieces' buffers (`crate::pieces`): the room asked for is in runs of it.
-    const GEOMETRY_CHUNK: u64 = 4 << 20;
 
     static LAST: AtomicU64 = AtomicU64::new(0);
     /// Heaps emptied, chunks moved and their bytes, since the start.
@@ -741,7 +766,7 @@ mod moves {
                     && taken * 8 <= size * MOST_TAKEN_EIGHTHS
                     && !fixed.contains(&n)
                     && movable.get(&n) == Some(&taken)
-                    && crate::heaps::room_beside(crate::heaps::Kind::CardTiles, GEOMETRY_CHUNK, n) >= taken
+                    && crate::heaps::room_beside(crate::heaps::Kind::CardTiles, crate::pieces::chunk(), n) >= taken
             })
             .min_by_key(|&&(_, size, free)| size - free)
         else {
@@ -901,8 +926,9 @@ pub(crate) fn reserved_line() -> String {
         })
         .collect();
     format!(
-        "reserved buffers: {}; tiles heaps emptied by moving geometry chunks {}, chunks moved {} ({} MB)",
+        "reserved buffers: {}, {} MB of it under pieces; tiles heaps emptied by moving geometry chunks {}, chunks moved {} ({} MB)",
         parts.join("; "),
+        crate::pieces::taken_bytes() >> 20,
         moves::MOVED[0].load(Ordering::Relaxed),
         moves::MOVED[1].load(Ordering::Relaxed),
         moves::MOVED[2].load(Ordering::Relaxed) >> 20
@@ -931,17 +957,61 @@ pub(crate) fn counts(class: Class) -> Counts {
 mod tests {
     use super::*;
 
+    /// The tests that ask for spare chunks, in turn: two asking at the same first moment, one is told
+    /// "not now" ([`parked`]) and its chunk goes to NULL, which is allowed but not what they look at.
+    static PARKING: Mutex<()> = Mutex::new(());
+
+    /// Ray tracing's chunks go to a spare one of their class too, and come back: many, over and over, with the
+    /// card at work beside it.
+    #[test]
+    #[ignore = "requires a D3D12 adapter with tiled resources; takes ten seconds"]
+    fn ray_tracings_chunks_are_parked_and_come_back() {
+        let _turn = PARKING.lock().unwrap_or_else(|e| e.into_inner());
+        let host = crate::host::host().expect("a device");
+        let places: Vec<_> = [Class::Positions, Class::Structures, Class::Geometry]
+            .map(|c| parked(c, c.parked_chunk()).expect("a spare chunk"))
+            .into_iter()
+            .map(|(heap, at)| (heap.as_raw() as usize, at))
+            .collect();
+        assert!(places[0] != places[1] && places[1] != places[2] && places[0] != places[2]);
+        assert!(parked(Class::Structures, 1 << 20).is_none(), "no larger one");
+        for (class, state) in [
+            (Class::Structures, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE),
+            (Class::Positions, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ] {
+            let chunk = class.parked_chunk();
+            let Some(buffer) = Sparse::new(64 * chunk, chunk, state, class) else { return };
+            for _ in 0..2 {
+                let spans: Vec<_> = (0..64).map(|n| buffer.span(n * chunk, chunk).expect("memory")).collect();
+                send(host);
+                drop(spans);
+                std::thread::sleep(std::time::Duration::from_micros(IDLE_US + 200_000));
+                send(host);
+                assert!(registry().buffers[&buffer.id].chunks.is_empty(), "the idle chunks gave their memory back");
+                // SAFETY: a plain query.
+                unsafe { host.device.GetDeviceRemovedReason() }.expect("the card is there");
+            }
+        }
+    }
+
     /// A chunk of streamed geometry that goes is parked on the spare one: what the others hold stands
     /// whatever is written at its address then, and mapped anew it holds what is written to it.
     #[test]
     #[ignore = "requires a D3D12 adapter with tiled resources; takes three seconds"]
     fn a_parked_chunk_disturbs_nobody_and_comes_back() {
+        let _turn = PARKING.lock().unwrap_or_else(|e| e.into_inner());
+        // (A small card's chunk too: `crate::pieces::chunk`.)
+        for step in [PARKED_CHUNK, PARKED_CHUNK / 2] {
+            a_parked_chunk_of(step);
+        }
+    }
+
+    fn a_parked_chunk_of(step: u64) {
         let host = crate::host::host().expect("a device");
-        let Some(buffer) = Sparse::new(3 * PARKED_CHUNK, PARKED_CHUNK, D3D12_RESOURCE_STATE_COMMON, Class::Geometry) else {
+        let Some(buffer) = Sparse::new(3 * step, step, D3D12_RESOURCE_STATE_COMMON, Class::Geometry) else {
             return;
         };
-        assert!(parked(Class::Geometry, PARKED_CHUNK).is_some());
-        assert!(parked(Class::Structures, 64 << 10).is_none() && parked(Class::Positions, 1 << 20).is_none());
+        assert!(parked(Class::Geometry, step).is_some());
         const LEN: u64 = 64 << 10;
         let (from, up) = host.shared_buffer(crate::hostmem::Pool::Upload, 4 * LEN).unwrap();
         let (to, back) = host.shared_buffer(crate::hostmem::Pool::ReadBack, 4 * LEN).unwrap();
@@ -966,17 +1036,17 @@ mod tests {
         };
         // SAFETY: live buffers, ranges in them.
         let write = |chunk: u64, value: u64| {
-            run(&|l| unsafe { l.CopyBufferRegion(buffer.resource(), chunk * PARKED_CHUNK, &from, (value - 1) * LEN, LEN) })
+            run(&|l| unsafe { l.CopyBufferRegion(buffer.resource(), chunk * step, &from, (value - 1) * LEN, LEN) })
         };
         let read = |chunk: u64| {
-            run(&|l| unsafe { l.CopyBufferRegion(&to, 0, buffer.resource(), chunk * PARKED_CHUNK, LEN) });
+            run(&|l| unsafe { l.CopyBufferRegion(&to, 0, buffer.resource(), chunk * step, LEN) });
             // SAFETY: mapped memory the card is done with.
             let bytes = unsafe { std::slice::from_raw_parts(back.cast::<u8>(), LEN as usize) };
             assert!(bytes.iter().all(|&b| b == bytes[0]), "chunk {chunk}");
             u64::from(bytes[0])
         };
         let goes = buffer.span(0, LEN).expect("memory");
-        let stays = buffer.span(PARKED_CHUNK, LEN).expect("memory");
+        let stays = buffer.span(step, LEN).expect("memory");
         send(host);
         write(0, 1);
         write(1, 2);

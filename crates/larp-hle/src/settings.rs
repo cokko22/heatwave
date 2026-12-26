@@ -934,7 +934,7 @@ fn floors_are_read_and_name_options_and_values_there_are() {
 #[test]
 fn the_pro_profile_names_options_and_values_there_are() {
     let script = include_str!("../../../package/bin/launch.ps1");
-    let from = script.find("if ($Pro) {").expect("the profile");
+    let from = script.find("if ($Pro -or $proPicture) {").expect("the profile");
     let list = &script[from..from + script[from..].find("\n}").expect("its end")];
     let text: String = list.lines().filter_map(|l| l.split('\'').nth(1)).collect();
     let floors = parse_floors(&text);

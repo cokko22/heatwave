@@ -122,6 +122,9 @@ fn title_programs_run_on_the_processor() {
     let lanes = std::env::var("LARP_REAL_LANES").ok().and_then(|n| n.parse().ok()).unwrap_or(12);
     crate::emit::set_host_amd(true);
     crate::emit::set_host_helper_waves(true);
+    // (The holds a card's view heap brings, as `descriptor::host::probe_view_limit` sets them.)
+    crate::emit::set_view_heap_limit(999_999);
+    crate::emit::set_view_title_limit(606_782);
     let asked = std::env::var("LARP_REAL_HASHES").unwrap_or_default();
     let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "dxbc")).collect();
     files.sort();
@@ -163,6 +166,9 @@ fn title_programs_run_on_made_up_inputs() {
     let mut host = device(warp).unwrap();
     crate::emit::set_host_amd(true);
     crate::emit::set_host_helper_waves(true);
+    // (The holds a card's view heap brings, as `descriptor::host::probe_view_limit` sets them.)
+    crate::emit::set_view_heap_limit(999_999);
+    crate::emit::set_view_title_limit(606_782);
     let asked = std::env::var("LARP_REAL_HASHES").unwrap_or_default();
     let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.to_string_lossy().ends_with(".compute.dxbc")).collect();
     files.sort();

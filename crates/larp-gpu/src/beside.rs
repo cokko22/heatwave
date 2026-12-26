@@ -62,7 +62,7 @@ impl Drop for Beside {
 /// The answer is joined or dropped, not forgotten, before anything `job` borrows ends.
 pub(crate) unsafe fn part<'a>(job: Box<dyn FnOnce() + Send + 'a>) -> Beside {
     static POOL: LazyLock<Option<Arc<crate::work_queue::WorkQueue<Arc<Task>>>>> = LazyLock::new(|| {
-        crate::work_queue::spawn_pool("larp-record-parts", 3, None, crate::host::frame_thread, |t: Arc<Task>| {
+        crate::work_queue::spawn_pool("larp-record-parts", 3, None, crate::host::waited_for_thread, |t: Arc<Task>| {
             crate::cardzones::apart();
             t.work()
         })
@@ -103,6 +103,30 @@ fn hand(pool: &Option<Arc<crate::work_queue::WorkQueue<Arc<Task>>>>, job: Job) -
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn a_part_runs_at_the_priority_of_the_thread_that_waits_for_it() {
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        let me = std::thread::current().id();
+        // (The caller does a part itself that no helper has taken yet: until one was a helper's.)
+        for _ in 0..1_000 {
+            let seen = Mutex::new((me, 0));
+            // SAFETY: joined below, while `seen` stands.
+            let part = unsafe {
+                part(Box::new(|| {
+                    *seen.lock().unwrap() = (std::thread::current().id(), GetThreadPriority(GetCurrentThread()));
+                }))
+            };
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            part.join();
+            let (who, level) = *seen.lock().unwrap();
+            if who != me {
+                assert_eq!(level, 1, "above normal");
+                return;
+            }
+        }
+        panic!("no helper took a part");
+    }
 
     #[test]
     fn a_job_is_done_once_by_the_join() {

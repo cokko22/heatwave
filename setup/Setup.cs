@@ -149,6 +149,9 @@ sealed class Work
             // (Shaders an older version had and this one has not must not stay.)
             var shaders = Path.Combine(To, @"bin\shader-replace");
             if (Directory.Exists(shaders)) Directory.Delete(shaders, true);
+            // (1.1 brought its source as a zip of 160 MB; it is on GitHub only now.)
+            var source = Path.Combine(To, "heatwave-source.zip");
+            if (File.Exists(source)) File.Delete(source);
             for (int i = 0; i < names.Length; i++)
             {
                 var name = names[i].Substring(top.Length).Replace('/', '\\');

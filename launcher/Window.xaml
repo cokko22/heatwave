@@ -193,6 +193,7 @@
             <RadioButton Style="{StaticResource Nav}" Content="Graphics"/>
             <RadioButton Style="{StaticResource Nav}" Content="Effects"/>
             <RadioButton Style="{StaticResource Nav}" Content="Game settings"/>
+            <RadioButton Style="{StaticResource Nav}" Content="Keybinds"/>
             <RadioButton Style="{StaticResource Nav}" Content="File locations"/>
             <RadioButton Style="{StaticResource Nav}" Content="Console"/>
           </StackPanel>
@@ -205,9 +206,10 @@
           <Image x:Name="Scene" Stretch="UniformToFill" HorizontalAlignment="Right" RenderOptions.BitmapScalingMode="HighQuality"/>
           <Rectangle VerticalAlignment="Bottom" Height="300"><Rectangle.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#00191919"/><GradientStop Color="#80191919" Offset="0.55"/><GradientStop Color="#E0191919" Offset="1"/></LinearGradientBrush></Rectangle.Fill></Rectangle>
           <StackPanel VerticalAlignment="Bottom" Margin="44,0,44,36">
-            <Image x:Name="Title" Width="478.0" Height="100.0" HorizontalAlignment="Left" Margin="-15,0,0,12" RenderOptions.BitmapScalingMode="HighQuality" AutomationProperties.Name="Heatwave"/>
+            <Image x:Name="Title" Width="478.0" Height="100.0" HorizontalAlignment="Left" Margin="-20,0,0,-2" RenderOptions.BitmapScalingMode="HighQuality" AutomationProperties.Name="Heatwave"/>
+            <!-- A line of its own, as wide as the two buttons under it (196 + 14 + 196): the first fact begins where Play does, the last ends where the other does. -->
+            <Grid x:Name="Setup" Width="406" HorizontalAlignment="Left" Margin="0,0,0,22"/>
             <DockPanel>
-              <StackPanel x:Name="Setup" DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center"/>
               <Button x:Name="Play" Style="{StaticResource Play}" IsDefault="True" Width="196" FontSize="22" HorizontalAlignment="Left" Content="Play"/>
               <Button x:Name="Warm" Style="{StaticResource Second}" HorizontalAlignment="Left" Width="196" FontSize="19" Margin="14,0,0,0" Content="Compile shaders"/>
               <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="18,0,0,0">

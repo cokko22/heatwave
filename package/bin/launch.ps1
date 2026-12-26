@@ -21,7 +21,7 @@ if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd aga
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = '60'; stream_budget = 'default'; fsr_fg_version = 'default'; crowd_density = '1'; traffic_density = '1'; first_person_fov = 'default' }
+$opt = @{ frame_rate = '60'; stream_budget = 'default'; fsr_fg_version = 'default'; crowd_density = '1'; traffic_density = '1'; first_person_fov = 'default'; field_of_view = 'default' }
 if (Test-Path $ini) {
     foreach ($line in Get-Content $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
@@ -109,7 +109,11 @@ $env:LARP_AIM_VIGNETTE = $effects
 $env:LARP_PICTURE_FLOOR = ''
 # PS5 Pro (series-x-pro.cmd): a Series X with these raised at least this far, for cards of 12 GB and more. An option
 # set in the F10 menu goes before its value here. (The set is vodka-rdna's, from recompdev/tequila and LMB.)
-if ($Pro) {
+# The other two profiles take them with "picture = pro" in heatwave.ini (the launcher's Graphics page): their own
+# console's memory and distances, the picture of this one.
+$proPicture = (Test-Path -LiteralPath $own) -and (Select-String -LiteralPath $own -Pattern '^\s*picture\s*=\s*pro\s*$' -Quiet)
+if ($proPicture -and -not $Pro) { Write-Host 'picture: the PS5 Pro settings (launcher)' }
+if ($Pro -or $proPicture) {
     $env:LARP_PICTURE_FLOOR = (
         'bvh_quality=ultra,rt_directional_shadows=low,rt_lod_light_shadows=on,rt_dynamic_shadows=on,' +
         'global_illumination_quality=high,reflection_quality=high,mirror_quality=high,' +
@@ -132,6 +136,8 @@ $env:LARP_CROWD_DENSITY = $opt['crowd_density']
 $env:LARP_TRAFFIC_DENSITY = $opt['traffic_density']
 # First-person FOV, horizontal degrees at 16:9 (70 to 120); default = the game's own.
 if ($opt['first_person_fov'] -ne 'default') { $env:LARP_FIRST_PERSON_FOV = $opt['first_person_fov'] }
+# The same for every other view.
+if ($opt['field_of_view'] -ne 'default') { $env:LARP_FOV = $opt['field_of_view'] }
 # Optional: uncomment to enable MFGUnlocker (DLSS FG on RTX 30-series) or HDR10 output:
 # Wake job workers when the main thread waits on a task graph (iceboerg; aims at 20-40 ms frame spikes): '1', 'all' or 'report'.
 # $env:LARP_JOIN_WAKE = '1'
@@ -151,6 +157,10 @@ $env:LARP_STAND_STACKS = '0'  # never stop every thread to look at a long call: 
 # (measuring run only: it takes time from frames that are late already) $env:LARP_CARD_SAMPLES = 'dips'  # where the card's time goes, measured only while frames run late (for the log)
 $env:LARP_CLOCK_KEEPER = 'always'  # the card's clock held up at all times (the 37th build's gaps-only way let it sag)
 $env:LARP_REBAR = '1'  # small data every shader reads lies in the card's memory, written by the processor (Resizable BAR, by AMD's per-game way); '0' off
+if (-not $SeriesS) {  # shadow maps drawn the way the game itself can: less memory on the card; '0' off, in user.ps1
+    $env:LARP_SHADOW_BY_DRAWING = '1'
+    $env:LARP_LAZY_DEPTH_TWIN = '1'
+}
 # $env:LARP_SUBMIT_PROFILE = (Join-Path (Split-Path $bin) 'logs\submit-samples.bin')  # twenty seconds in sixty: what the submitting thread runs
 # $env:LARP_CARD_TIMES = '1'  # measurement run: GPU time by program and the layer's waits, in the log
 # Exact mesh-shader counts are on by default; '0' goes back to the declared maxima.
@@ -174,9 +184,10 @@ if (Test-Path -LiteralPath $own) {
     # The Effects page: which of the program's switches each row is. (The vignette and the dark edges go together: the
     # program leaves both out for either.)
     $shown = @{ depth_of_field = @('LARP_DEPTH_OF_FIELD'); vignette = @('LARP_VIGNETTE', 'LARP_DARK_EDGES'); aim_vignette = @('LARP_AIM_VIGNETTE')
-        heat_haze = @('LARP_HEAT_HAZE'); film_grain = @('LARP_FILM_GRAIN'); lens_flares = @('LARP_LENS_FLARES') }
+        heat_haze = @('LARP_HEAT_HAZE'); film_grain = @('LARP_FILM_GRAIN'); lens_flares = @('LARP_LENS_FLARES'); chromatic_aberration = @('LARP_CHROMATIC_ABERRATION') }
     foreach ($line in Get-Content -LiteralPath $own -Encoding UTF8) {
         if ($line -match '^\s*optiscaler\s*=\s*on\s*$') { $menu = $true; continue }
+        if ($line -match '^\s*bloom\s*=\s*([\d.]+)\s*$') { $env:LARP_BLOOM = $Matches[1]; Write-Host "effect: bloom times $($Matches[1]) (launcher)"; continue }
         if ($line -match '^\s*effect_(\w+)\s*=\s*(on|off)\s*$' -and $shown[$Matches[1]]) {
             foreach ($name in $shown[$Matches[1]]) { Set-Item -Path "env:$name" -Value $(if ($Matches[2] -eq 'on') { '1' } else { '0' }) }
             Write-Host "effect: $($Matches[1].Replace('_', ' ')) $($Matches[2]) (launcher)"

@@ -2904,6 +2904,21 @@ pub(crate) fn frame_thread() {
     }
 }
 
+/// [`frame_thread`], for a thread that a translating thread waits for, or that holds a lock it wants: at the
+/// priority those have while a submission waits for them (`crate::list::thin`). Below it, with every processor
+/// taken, the helper stood aside with the lock held while the translator waited for it: calls of 8 to 13 ms, 7 to
+/// 12 of them off the processor (2026-12-26). `LARP_HELPERS_URGENT=0`: as before.
+pub(crate) fn waited_for_thread() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_HELPERS_URGENT").as_deref().map(str::trim) != Ok("0"));
+    frame_thread();
+    if *ON {
+        // SAFETY: this thread's own handle.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    }
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
@@ -14735,6 +14750,45 @@ impl HostList {
         }
     }
 
+    /// [`crate::shadow::Shadow::refresh`] of each of `copies`, `most` at the most (a copy, an address, bytes), asked by `ask`: what the
+    /// list is to hold and to bring up to date afterwards is the same, under one lock. The pass over the buffer
+    /// views asks some thousands in one list, and one by one, each with a lock of its own and the copies listed
+    /// first, that was 1.2 to 1.5 ms of a frame (2026-12-26).
+    pub(crate) fn refresh_all<'a>(
+        &self,
+        copies: impl Iterator<Item = (&'a std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+        most: usize,
+        ask: impl Fn(u64) -> Ask,
+    ) {
+        // Buffer objects a write lock is open on now: noted behind the lock ([`HostList::note_open_use`]).
+        let mut open: smallvec::SmallVec<[std::sync::Arc<crate::bufobj::Object>; 8]> = smallvec::SmallVec::new();
+        {
+            let mut guard = self.deferred();
+            let deferred = &mut *guard;
+            deferred.copies.reserve(most);
+            deferred.refreshed.reserve(most);
+            for (shadow, address, len) in copies {
+                let copy = std::sync::Arc::as_ptr(shadow) as usize;
+                if shadow.only_held() {
+                    if !deferred.held_sets.iter().any(|s| s.contains_key(&copy)) {
+                        deferred.copies_held.entry(copy).or_insert_with(|| shadow.clone());
+                    }
+                    if let Some(object) = shadow.object().filter(|o| o.lock_open()) {
+                        open.push(object.clone());
+                    }
+                    continue;
+                }
+                let bytes = shadow.within(address, len);
+                if deferred.refreshed.insert((copy, address as usize, bytes)) {
+                    deferred.copies.push(Step::Refresh(shadow.clone(), address as usize, bytes, ask(len)));
+                }
+            }
+        }
+        for object in &open {
+            self.note_open_use(object);
+        }
+    }
+
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
     /// to date when the list is submitted, copied whole (`Step::Exact`),
     /// once per range until a title copy intervenes; keeps the copy alive
@@ -16573,6 +16627,7 @@ impl Meter {
     fn intervals_line(&mut self) {
         crate::brightness::line();
         crate::clockkeeper::line();
+        crate::cardpace::line();
         let mut times = std::mem::take(&mut self.intervals);
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
@@ -16606,6 +16661,12 @@ impl Meter {
             let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(us);
             crate::clockkeeper::presented(us);
+            if let Some(h) = host() {
+                let end = (&h.fences[crate::queues::GRAPHICS], h.signalled_last(crate::queues::GRAPHICS));
+                crate::cardpace::presented(end.0, end.1);
+                crate::draw::look_ahead();
+                crate::overlapprobe::presented(h, us, end);
+            }
             crate::hitch::frame(us, host().map_or([0; 2], |h| [h.behind_now(crate::queues::GRAPHICS), h.behind_now(crate::queues::COMPUTE)]));
             if let Some(cap) = crate::frame::world_interval()
                 && crate::frame::in_world()
@@ -16969,12 +17030,24 @@ impl Meter {
             {
                 let [longest, most, all, changed] =
                     crate::draw::HEAP_PASS_LONGEST.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+                let looks = crate::draw::HEAP_LOOKS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / line_frames);
+                let [draw_roots, roots, draw_programs, programs] =
+                    crate::draw::ROOTS_SET.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / line_frames);
+                tracing::info!(
+                    "programs set a frame: {draw_programs:.0} for draws, {draw_roots:.0} of them with another root signature; \
+                     {programs:.0} for dispatches, {roots:.0} with another"
+                );
                 if most > 0 {
                     tracing::info!(
                         "the pass over the buffer views picked by index: {picked_ms:.2} ms a frame, the longest {:.1} ms; at \
-                         most {most} views looked at in one, every view in {all} passes; {:.0} a frame found changed",
+                         most {most} views looked at in one, every view in {all} passes; {:.0} a frame found changed; \
+                         of it looking {:.2} ms, giving them to the list {:.2}; looked at ahead {:.2} ms, {:.0} views",
                         longest as f64 / 1e3,
-                        changed as f64 / line_frames
+                        changed as f64 / line_frames,
+                        looks[0] / 1e3,
+                        looks[1] / 1e3,
+                        looks[2] / 1e3,
+                        looks[3]
                     );
                 }
             }
@@ -20171,7 +20244,7 @@ impl Host {
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
-    /// is reserved (the layer reserves none).
+    /// is reserved (`crate::cardmem` `reserve`).
     pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -20189,6 +20262,15 @@ impl Host {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
         Some([all(&own), all(&shared)])
+    }
+
+    /// Asks the system to keep `bytes` of the card's own memory for this process (0: none).
+    pub(crate) fn reserve_video_memory(&self, bytes: u64) -> windows::core::Result<()> {
+        let Some(adapter) = self.adapter.as_ref() else {
+            return Err(windows::Win32::Foundation::E_NOINTERFACE.into());
+        };
+        // SAFETY: a live adapter, its first node and the card's own memory group.
+        unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes) }
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
@@ -22818,5 +22900,72 @@ mod rx_6000_tests {
         assert!([0x73bf, 0x73df, 0x73ff, 0x743f].into_iter().all(super::is_rx_6000));
         // RX 5700 XT, 7900 XTX, 7600, 9070 XT, 9060 XT, Radeon 780M.
         assert!(![0x731f, 0x744c, 0x7480, 0x7550, 0x7590, 0x15bf].into_iter().any(super::is_rx_6000));
+    }
+}
+
+#[cfg(test)]
+mod refresh_all_tests {
+    use super::*;
+    use crate::askwhy::{Ask, Who};
+
+    /// Copies asked of a list at once leave it as when each is asked by itself; and what both take.
+    #[test]
+    #[ignore = "needs a card: the copies are real ones"]
+    fn copies_asked_at_once_leave_a_list_as_one_by_one() {
+        const COPIES: u64 = 3_000;
+        let host = host().expect("a device");
+        let (buffer, data) = host.shared_buffer(crate::hostmem::Pool::ReadBack, 1 << 16).unwrap();
+        let at = |n: u64| 0x4000_0000 + n * 0x2_0000;
+        let mut copies: Vec<std::sync::Arc<crate::shadow::Shadow>> =
+            (0..COPIES).map(|n| crate::shadow::Shadow::plain_for_test(&buffer, data, at(n), 0x1_0000)).collect();
+        copies.extend((COPIES..COPIES + 40).map(|n| crate::shadow::Shadow::owned_for_test(at(n), 0x1_0000).unwrap()));
+        // Some twice, some past their copy's end.
+        let asks: Vec<(usize, u64, u64)> = (0..copies.len() * 5 / 4)
+            .map(|k| {
+                let n = (k * 7919) % copies.len();
+                (n, at(n as u64) + (n as u64 % 60) * 1024, if k % 11 == 0 { 0x2_0000 } else { 4096 })
+            })
+            .collect();
+        let state = |l: &HostList| {
+            let d = l.deferred();
+            let mut asked: Vec<_> = d.refreshed.iter().copied().collect();
+            asked.sort_unstable();
+            let steps: Vec<_> = d
+                .copies
+                .iter()
+                .map(|s| match s {
+                    Step::Refresh(shadow, address, len, _) => (std::sync::Arc::as_ptr(shadow) as usize, *address, *len),
+                    _ => panic!("another step"),
+                })
+                .collect();
+            let mut held: Vec<_> = d.copies_held.keys().copied().collect();
+            held.sort_unstable();
+            (asked, steps, held)
+        };
+        let mut took = [0f64; 2];
+        for round in 0..40 {
+            let lists = [0, 1].map(|_| host.new_list().unwrap());
+            for way in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let began = std::time::Instant::now();
+                if way == 0 {
+                    let listed: Vec<_> = asks.iter().map(|&(n, a, len)| (copies[n].clone(), a, len)).collect();
+                    for (shadow, a, len) in &listed {
+                        shadow.refresh(&lists[0], *a, *len, Ask::sized(Who::HeapViews, *len));
+                    }
+                } else {
+                    let all = asks.iter().map(|&(n, a, len)| (&copies[n], a, len));
+                    lists[1].refresh_all(all, asks.len(), |len| Ask::sized(Who::HeapViews, len));
+                }
+                took[way] += began.elapsed().as_secs_f64() * 1e3 / 40.0;
+            }
+            let (one, all) = (state(&lists[0]), state(&lists[1]));
+            assert_eq!(one, all);
+            assert!(one.1.len() >= COPIES as usize && one.2.len() == 40);
+            for l in lists {
+                l.close();
+                l.release();
+            }
+        }
+        println!("{} copies asked of a list: one by one {:.3} ms, at once {:.3} ms", asks.len(), took[0], took[1]);
     }
 }

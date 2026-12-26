@@ -759,6 +759,19 @@ fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
     }
 }
 
+/// The table of view shifts for a replacement that reads it ([`SLOT_SHIFTS`]) of a program that reads
+/// views from tables or the heap: the translation itself takes a listed view's shift from its slot's
+/// number (`crate::descriptor::stage::class`) and may bind no table, which the layer keeps all the same.
+fn declare_shifts(host: &mut HostShader, bindings: &[Binding]) {
+    let reads = bindings
+        .iter()
+        .any(|b| b.kind == 4 && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&u32::from(SLOT_SHIFTS)));
+    let views = [SLOT_TABLES, SLOT_STRIDES].iter().any(|s| host.root_srvs.contains(s));
+    if reads && views && !host.root_srvs.contains(&SLOT_SHIFTS) {
+        host.root_srvs.push(SLOT_SHIFTS);
+    }
+}
+
 /// What the host declares for a stage translated as `host`, for the log.
 fn interface(host: &HostShader) -> String {
     let slots = |s: &[u8]| s.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
@@ -991,6 +1004,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    let mut with = with;
+    declare_shifts(&mut with, &file.bindings);
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)

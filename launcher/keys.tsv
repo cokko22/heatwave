@@ -1,0 +1,45 @@
+On foot	move_up	moveup	Move forward / Gas		W	W
+On foot	move_down	movedown	Move back / Brake		S	S
+On foot	move_left	moveleft	Move left / Steer left		A	A
+On foot	move_right	moveright	Move right / Steer right		D	D
+On foot	sprint	a	Sprint / Handbrake (A)	Controller A	Shift	Space
+On foot	confirm		Confirm (A)	Controller A, for menus	Enter	Enter
+On foot	jump	x	Jump / Melee (X)	Controller X	Space	Mouse3, B
+On foot	melee		Melee, a key more (X)	Controller X, beside the key above	none	none
+On foot	reload	b	Reload / Cancel (B)	Controller B	R	Ctrl
+On foot	cancel		Back (B)	Controller B, for menus	Backspace	Backspace
+On foot	enter_vehicle	y	Enter / Hijack (Y)	Controller Y	F	F, E
+On foot	interact		Interact (D-pad right)		E	none
+On foot	weapon_wheel	lb	Weapon wheel (LB)	Hold it	Tab	Tab
+On foot	cover	rb	Cover / Fire from a car (RB)		Q	Q
+On foot	crouch	ls	Crouch / Horn (left stick click)		Ctrl	Shift
+On foot	look_behind	rs	Look behind (right stick click)	The wheel click does this too	C	C
+On foot	focus		Focus / Special (both sticks)		CapsLock	CapsLock
+On foot	shoot_key	rt	Shoot / Gas (RT)	The left mouse button does this too, until you put a mouse button here	X	X
+On foot	aim_key	lt	Aim / Brake (LT)	The right mouse button does this too, until you put a mouse button here	Z	Z
+On foot	walk		Walk slowly	Hold it	none	G
+Menus and phone	menu	start	Pause menu (Menu)		Esc	Esc
+Menus and phone	pause		Pause, a key more (Menu)		P	P
+Menus and phone	map		Map		M	none
+Menus and phone	view	back,select	Camera distance (View)		V	V, M
+Menus and phone	dpad_up	dpadup	Phone / Up (D-pad)	1 does this too	Up	Up, T
+Menus and phone	dpad_down	dpaddown	Characters / Down (D-pad)	2 does this too	Down	Down
+Menus and phone	dpad_left	dpadleft	Left (D-pad)	3 does this too	Left	Left
+Menus and phone	dpad_right	dpadright	Right (D-pad)	4 does this too	Right	Right
+At the wheel	handbrake		Handbrake		Space	Space
+At the wheel	horn		Horn	Hold it	none	G
+At the wheel	radio_wheel		Radio / Vehicle menu		none	Q
+At the wheel	headlights		Headlights		none	H
+Minigames	left_stick_drag		Turn or drag with the mouse, left stick	Hold it and move the mouse	none	Mouse4
+Minigames	right_stick_drag		Turn or drag with the mouse, right stick	Hold it and move the mouse	none	Mouse5
+Minigames	right_stick_mouse	rightstickmouse	Mouse as the right stick	Hold it, with direct camera control	Alt	Alt
+In a plane or helicopter	flight_throttle_up	flightthrottleup	Throttle up / Climb		none	NumAdd
+In a plane or helicopter	flight_throttle_down	flightthrottledown	Throttle down / Descend		none	NumSubtract
+In a plane or helicopter	flight_yaw_left	flightyawleft	Turn left		none	Q, Num7
+In a plane or helicopter	flight_yaw_right	flightyawright	Turn right		none	E, Num9
+In a plane or helicopter	flight_pitch_down	flightpitchdown	Nose down		none	W, Num8
+In a plane or helicopter	flight_pitch_up	flightpitchup	Nose up		none	S, Num5
+In a plane or helicopter	flight_roll_left	flightrollleft	Roll left		none	A, Num4
+In a plane or helicopter	flight_roll_right	flightrollright	Roll right		none	D, Num6
+In a plane or helicopter	flight_fire	flightfire	Fire		none	Space, Num0
+In a plane or helicopter	flight_gear	flightgear	Landing gear		none	G
