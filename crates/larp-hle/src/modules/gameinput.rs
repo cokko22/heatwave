@@ -865,6 +865,10 @@ impl Hub {
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            // Direct WingVIn-style pad[0] injection from HeatwaveBenchPad shared memory (bypasses XInput/GameInput hooks).
+            if let Some(driver) = bench_pad::read() {
+                pads[0] = Some(driver);
+            }
             let pressed = pads;
             // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
@@ -1916,5 +1920,103 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+/// Direct WingVIn-style benchmark pad[0] injector via `"Local\HeatwaveBenchPad"` shared memory.
+/// Matches WingVIn's `pads[0] = Some(input)` in `pengvin-hle/src/modules/gameinput.rs`.
+mod bench_pad {
+    use super::PadState;
+    #[cfg(windows)]
+    use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+
+    #[cfg(windows)]
+    const MAGIC_HWPD: u32 = 0x4857_5044;
+
+    #[cfg(windows)]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SharedBenchPad {
+        magic: u32,
+        active: u32,
+        buttons: u16,
+        left_trigger: u8,
+        right_trigger: u8,
+        thumb_lx: i16,
+        thumb_ly: i16,
+        thumb_rx: i16,
+        thumb_ry: i16,
+        packet_seq: u32,
+    }
+
+    #[cfg(windows)]
+    static SHM_HANDLE: AtomicIsize = AtomicIsize::new(0);
+    #[cfg(windows)]
+    static SHM_VIEW: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(windows)]
+    static LOGGED_FIRST: AtomicUsize = AtomicUsize::new(0);
+
+    #[cfg(windows)]
+    pub fn read() -> Option<PadState> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            FILE_MAP_READ, MapViewOfFile, OpenFileMappingA,
+        };
+        let mut view = SHM_VIEW.load(Ordering::Acquire) as *const SharedBenchPad;
+        if view.is_null() {
+            // SAFETY: null-terminated ASCII kernel object name.
+            let h = unsafe { OpenFileMappingA(FILE_MAP_READ, 0, b"Local\\HeatwaveBenchPad\0".as_ptr()) };
+            if h.is_null() {
+                return None;
+            }
+            // SAFETY: mapping size matches SharedBenchPad (24 bytes).
+            let v = unsafe { MapViewOfFile(h, FILE_MAP_READ, 0, 0, core::mem::size_of::<SharedBenchPad>()) };
+            if v.Value.is_null() {
+                unsafe { CloseHandle(h) };
+                return None;
+            }
+            SHM_HANDLE.store(h as isize, Ordering::Release);
+            SHM_VIEW.store(v.Value as usize, Ordering::Release);
+            view = v.Value as *const SharedBenchPad;
+        }
+        // SAFETY: mapped read-only for the lifetime of the process.
+        let snap = unsafe { core::ptr::read_volatile(view) };
+        if snap.magic != MAGIC_HWPD || snap.active != 1 {
+            return None;
+        }
+        if LOGGED_FIRST.swap(1, Ordering::AcqRel) == 0 {
+            tracing::info!("bench_pad: direct GameInput pads[0] injection ACTIVE (WingVIn mode)");
+        }
+        let stick = |v: i16| (f32::from(v) / 32767.0).clamp(-1.0, 1.0);
+        // Translate XInput button bits directly into GameInput PadState bits.
+        let mut buttons = 0u32;
+        if snap.buttons & 0x0010 != 0 { buttons |= super::MENU; }
+        if snap.buttons & 0x0020 != 0 { buttons |= super::VIEW; }
+        if snap.buttons & 0x1000 != 0 { buttons |= super::A; }
+        if snap.buttons & 0x2000 != 0 { buttons |= super::B; }
+        if snap.buttons & 0x4000 != 0 { buttons |= super::X; }
+        if snap.buttons & 0x8000 != 0 { buttons |= super::Y; }
+        if snap.buttons & 0x0001 != 0 { buttons |= super::UP; }
+        if snap.buttons & 0x0002 != 0 { buttons |= super::DOWN; }
+        if snap.buttons & 0x0004 != 0 { buttons |= super::LEFT; }
+        if snap.buttons & 0x0008 != 0 { buttons |= super::RIGHT; }
+        if snap.buttons & 0x0100 != 0 { buttons |= super::LEFT_SHOULDER; }
+        if snap.buttons & 0x0200 != 0 { buttons |= super::RIGHT_SHOULDER; }
+        if snap.buttons & 0x0040 != 0 { buttons |= super::LEFT_STICK; }
+        if snap.buttons & 0x0080 != 0 { buttons |= super::RIGHT_STICK; }
+        Some(PadState {
+            buttons,
+            left_trigger: f32::from(snap.left_trigger) / 255.0,
+            right_trigger: f32::from(snap.right_trigger) / 255.0,
+            left_x: stick(snap.thumb_lx),
+            left_y: stick(snap.thumb_ly),
+            right_x: stick(snap.thumb_rx),
+            right_y: stick(snap.thumb_ry),
+        })
+    }
+
+    #[cfg(not(windows))]
+    pub fn read() -> Option<PadState> {
+        None
     }
 }

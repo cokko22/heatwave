@@ -134,6 +134,8 @@ sealed partial class Launcher
             var page = (string)n.Content;
             n.Checked += delegate { Show(page); Appear(); };
         }
+        Find<Button>("StopBtn").Click += delegate { StopRunningGame(); };
+        WireBenchmarkModal();
         Find<Button>("Warm").Click += delegate { Start(true); };
         Find<Button>("Memory").Click += delegate { AskMemory(); };
         Find<Button>("AskNo").Click += delegate { Asked(); };
@@ -149,6 +151,9 @@ sealed partial class Launcher
         // Tab moves nothing here.
         Window.PreviewKeyDown += (from, e) => { if (e.Key == Key.Tab) e.Handled = true; };
         Find<Button>("Min").Click += delegate { Window.WindowState = WindowState.Minimized; };
+        Find<Button>("Max").Click += delegate { ToggleMaximize(); };
+        Window.StateChanged += delegate { UpdateMaximizeIcon(); };
+        Window.SourceInitialized += delegate { ApplyRoundedCorners(); };
         Find<Button>("Shut").Click += delegate { Window.Close(); };
         Window.Closing += delegate(object s, System.ComponentModel.CancelEventArgs e)
         {
@@ -157,6 +162,7 @@ sealed partial class Launcher
         play.Click += delegate { Start(false); };
         watch.Tick += delegate { Look(); };
         Window.Loaded += delegate { Look(); watch.Start(); };
+        Window.Loaded += delegate { StartController(); };
         Show(tab);
         Idle();
     }
@@ -317,6 +323,8 @@ sealed partial class Launcher
         bool still = !running && !copying;
         Find<Grid>("Home").Visibility = tab == "Home" ? Visibility.Visible : Visibility.Collapsed;
         Find<ScrollViewer>("Sheet").Visibility = tab == "Home" ? Visibility.Collapsed : Visibility.Visible;
+        AnimateTabSwitch(tab == "Home" ? (FrameworkElement)Find<Grid>("Home") : Find<ScrollViewer>("Sheet"),
+            tab == "Home" ? Find<TranslateTransform>("HomeSlide") : Find<TranslateTransform>("SheetSlide"));
         Find<Border>("Toast").Visibility = Visibility.Collapsed;
         Find<Button>("Warm").IsEnabled = still && Missing() == null;
         boxes.IsEnabled = still || tab == "File locations" || tab == "Console";
@@ -334,6 +342,13 @@ sealed partial class Launcher
         if (tab == "Graphics") Graphics();
         else if (tab == "Effects") Effects();
         else if (tab == "Game settings") GameSettings();
+        else if (tab == "Mods") ModsPage();
+        else if (tab == "Saves") SavesPage();
+        else if (tab == "Profiles") ProfilesPage();
+        else if (tab == "Benchmarks") BenchmarksPage();
+        else if (tab == "Updates") UpdatesPage();
+        else if (tab == "Diagnostics") DiagnosticsPage();
+        else if (tab == "Appearance") AppearancePage();
         else if (tab == "Keybinds") Keybinds();
         else if (tab == "Console") ConsolePage();
         else Locations();
@@ -930,9 +945,24 @@ sealed partial class Launcher
         running = now;
         // (Nothing to compile beside a game that runs: the button goes.)
         Find<Button>("Warm").Visibility = now ? Visibility.Collapsed : Visibility.Visible;
+        Find<Button>("StopBtn").Visibility = now ? Visibility.Visible : Visibility.Collapsed;
         Show(tab);
         Idle();
-        if (now) { play.Content = "Playing"; play.Tag = "busy"; play.IsEnabled = false; Progress(1, "Green"); }
+        if (now)
+        {
+            play.Content = "Playing"; play.Tag = "busy"; play.IsEnabled = false; Progress(1, "Green");
+            // Park Windows' startup blue spinner cursor cleanly at the bottom-right corner once the game is in front.
+            Mouse.OverrideCursor = null;
+            var parkTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+            int tries = 0;
+            parkTimer.Tick += delegate
+            {
+                tries++;
+                if (!running || tries > 15) { parkTimer.Stop(); return; }
+                if (IsGameForeground()) { ParkCursorOffscreen(); parkTimer.Stop(); }
+            };
+            parkTimer.Start();
+        }
     }
 
     public void Picture(string file, string name)
