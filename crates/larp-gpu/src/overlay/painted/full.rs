@@ -117,7 +117,8 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
 
     // The rate, large and light; while frames are generated the rate shown after it. At the right the
     // frame time over the 1 % low.
-    let rate = text(left - 2.0 * k, PAD - 16.0, 48.0, 300, MINT, Align::Left, &format!("{:.0}", s.fps));
+    let accent = panels::accent_rgb();
+    let rate = text(left - 2.0 * k, PAD - 16.0, 48.0, 300, accent, Align::Left, &format!("{:.0}", s.fps));
     let x = left + rate;
     text(x, PAD + 18.5, 13.0, 400, LABEL, Align::Left, "fps");
     if s.generation.0 > 1 {
@@ -148,16 +149,27 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         y += FACT;
     }
 
-    c.line((left, (PAD + HEAD - 14.0) * k, right - left, 34.0 * k), &heights(&s.times, 80), (1.3 * k).max(1.2), MINT);
+    c.line((left, (PAD + HEAD - 14.0) * k, right - left, 34.0 * k), &heights(&s.times, 80), (1.5 * k).max(1.4), accent);
     let mut y = PAD + HEAD + LINE + 13.5;
-    let (wide, thick) = (right - left, (2.0 * k).max(2.0));
+    let (wide, thick) = (right - left, (3.0 * k).max(2.5));
+    let vram_col: [u8; 3] = [143, 123, 255]; // #8f7bff purple
+    let ram_col: [u8; 3] = [79, 216, 196];   // #4fd8c4 teal
     for (i, m) in rows.iter().enumerate() {
         if !names[i].is_empty() {
             y += NAME;
         }
-        c.bar(left, y * k, wide, thick, TEXT, 0.12);
+        c.bar(left, y * k, wide, thick, TEXT, 0.14);
         let full = m.full.clamp(0.0, 1.0) * wide;
-        c.bar(left, y * k, full, thick, if m.limit { LIMIT } else { LEAF }, 1.0);
+        let col = if m.limit {
+            LIMIT
+        } else if m.label == "VRAM" {
+            vram_col
+        } else if m.label == "RAM" {
+            ram_col
+        } else {
+            accent
+        };
+        c.bar(left, y * k, full, thick, col, 1.0);
         y += ROW;
     }
     c

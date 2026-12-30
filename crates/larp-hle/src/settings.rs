@@ -21,6 +21,7 @@
 mod extra;
 mod file;
 mod menu;
+mod mods_menu;
 mod share;
 
 use std::path::{Path, PathBuf};
@@ -535,7 +536,33 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// Applies a live setting change by key/value text (e.g. from the native `HEATWAVE`
+/// Pause Menu page via `.hw_live.cmd`).
+pub fn apply_live(key: &str, value: &str) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    let Some(o) = s.opts.iter().position(|opt| opt.def.key.eq_ignore_ascii_case(key)) else {
+        return;
+    };
+    let v_lo = value.trim().to_ascii_lowercase();
+    let pick = if v_lo == "default" || v_lo.is_empty() {
+        None
+    } else {
+        let Some(ci) = s.opts[o]
+            .def
+            .choices
+            .iter()
+            .position(|c| c.text.eq_ignore_ascii_case(value.trim()))
+        else {
+            return;
+        };
+        Some(ci)
+    };
+    menu::change(s, o, pick);
+}
+
 pub fn load(path: PathBuf) {
+    larp_gpu::overlay::perf::set_live_setting_hook(apply_live);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

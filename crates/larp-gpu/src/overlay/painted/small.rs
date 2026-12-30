@@ -18,8 +18,9 @@ pub(super) fn scale(height: u32) -> f32 {
 /// generation the rate shown), then unless hidden the frame time and the 1 % low.
 pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     let k = scale(height) * panels::scale();
+    let accent = panels::accent_rgb();
     let mut parts: Vec<(String, i32, [u8; 3])> = vec![
-        (format!("{:.0}", s.fps), 600, MINT),
+        (format!("{:.0}", s.fps), 600, accent),
         ("fps".into(), 400, LABEL),
     ];
     if s.generation.0 > 1 {

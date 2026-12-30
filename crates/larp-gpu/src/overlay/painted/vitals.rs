@@ -1,6 +1,7 @@
 //! The PC's figures for the full panel, read on the painting thread twice a second (the card's
 //! sensors once): nothing here runs on a thread of the title's.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::paint::Vitals;
@@ -17,14 +18,33 @@ pub(super) struct Meter {
     said: [Option<i32>; 3],
     /// The processor's name, read once.
     cpu_name: String,
+    /// Build hash string, read once.
+    build: String,
+    /// Logical CPU core count.
+    cpu_cores: u32,
+    /// Last thread CPU times for Ultra top-thread breakdown.
+    prev_threads: HashMap<u32, u64>,
+    prev_threads_at: Option<Instant>,
 }
 
 impl Meter {
     pub(super) fn new() -> Meter {
-        Meter { processor: processor(), sensors: amd::Sensors::open(), asked: None, said: [None; 3], cpu_name: cpu_name() }
+        let build = std::env::var("LARP_BUILD").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "d3709fb9".to_owned());
+        let cpu_cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+        Meter {
+            processor: processor(),
+            sensors: amd::Sensors::open(),
+            asked: None,
+            said: [None; 3],
+            cpu_name: cpu_name(),
+            build,
+            cpu_cores,
+            prev_threads: HashMap::new(),
+            prev_threads_at: None,
+        }
     }
 
-    pub(super) fn read(&mut self) -> Vitals {
+    pub(super) fn read(&mut self, want_threads: bool) -> Vitals {
         let now = processor();
         let (cpu, cpu_own) = match (self.processor, now) {
             (Some(was), Some(is)) => shares(was, is),
@@ -47,6 +67,34 @@ impl Meter {
         // as the output's size, 720 lines passed for 1080 (2026-12-26).
         let own = crate::console::current() != crate::console::Console::SeriesS;
         let render = render.or_else(|| own.then_some((output.0 * 2 / 3, output.1 * 2 / 3)));
+        let acct = crate::hostmem::now();
+        let card = |p: crate::hostmem::Pool| acct.pools[p as usize][crate::hostmem::Place::Card as usize];
+        let p_streamed = card(crate::hostmem::Pool::Streamed);
+        let p_textures = card(crate::hostmem::Pool::Textures);
+        let p_copies = card(crate::hostmem::Pool::Copies);
+        let p_fed = card(crate::hostmem::Pool::FedHeap);
+        let p_geom = card(crate::hostmem::Pool::Geometry);
+        let p_rt = card(crate::hostmem::Pool::RayTracing);
+        let p_bind = card(crate::hostmem::Pool::Bind);
+        let p_fg = card(crate::hostmem::Pool::FrameGen);
+        let p_sharp = card(crate::hostmem::Pool::Sharpen);
+        let p_upload = card(crate::hostmem::Pool::Upload);
+        let p_read = card(crate::hostmem::Pool::ReadBack);
+        let p_diag = card(crate::hostmem::Pool::Diagnostics);
+        let p_alias = card(crate::hostmem::Pool::AliasPool);
+        let p_free = acct.free[crate::hostmem::Place::Card as usize];
+        let vram_pools = [
+            p_textures,
+            p_copies + p_fed + p_geom,
+            p_upload + p_read + p_bind + p_diag + p_alias + p_fg + p_sharp,
+            p_streamed,
+            p_rt,
+            p_alias + p_fg + p_sharp,
+            p_geom + p_copies + p_fed,
+            p_bind + p_upload + p_read + p_diag + p_free,
+            acct.total(crate::hostmem::Place::Card),
+        ];
+        let top_threads = if want_threads { self.sample_top_threads() } else { Vec::new() };
         Vitals {
             gpu_name: crate::host::host().and_then(|h| h.adapter_name()).unwrap_or_default(),
             cpu_name: self.cpu_name.clone(),
@@ -64,7 +112,69 @@ impl Meter {
             compiling,
             vram,
             ram: ram(),
+            vram_pools,
+            rt_on: p_rt > 0,
+            build: self.build.clone(),
+            cpu_cores: self.cpu_cores,
+            top_threads,
         }
+    }
+
+    fn sample_top_threads(&mut self) -> Vec<(u32, f32)> {
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::Threading::{GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+        let pid = std::process::id();
+        let now = Instant::now();
+        let elapsed_100ns = self
+            .prev_threads_at
+            .map(|t| (now.duration_since(t).as_secs_f64() * 10_000_000.0).max(1.0));
+        self.prev_threads_at = Some(now);
+        let mut current: HashMap<u32, u64> = HashMap::new();
+        let mut deltas: Vec<(u32, f32)> = Vec::new();
+        // SAFETY: plain Toolhelp32 + GetThreadTimes queries for our own process's threads.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+                return Vec::new();
+            }
+            let mut te: THREADENTRY32 = std::mem::zeroed();
+            te.dwSize = size_of::<THREADENTRY32>() as u32;
+            if Thread32First(snap, &mut te) != 0 {
+                loop {
+                    if te.th32OwnerProcessID == pid {
+                        let th = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, te.th32ThreadID);
+                        if !th.is_null() {
+                            let (mut c, mut e, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
+                            if GetThreadTimes(th, &mut c, &mut e, &mut k, &mut u) != 0 {
+                                let kt = (u64::from(k.dwHighDateTime) << 32) | u64::from(k.dwLowDateTime);
+                                let ut = (u64::from(u.dwHighDateTime) << 32) | u64::from(u.dwLowDateTime);
+                                let total = kt + ut;
+                                if let (Some(prev), Some(denom)) = (self.prev_threads.get(&te.th32ThreadID), elapsed_100ns) {
+                                    let d = total.saturating_sub(*prev);
+                                    if d > 0 {
+                                        let pct = (d as f64 * 100.0 / denom) as f32;
+                                        deltas.push((te.th32ThreadID, pct));
+                                    }
+                                }
+                                current.insert(te.th32ThreadID, total);
+                            }
+                            CloseHandle(th);
+                        }
+                    }
+                    if Thread32Next(snap, &mut te) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        self.prev_threads = current;
+        deltas.sort_by(|a, b| b.1.total_cmp(&a.1));
+        deltas.truncate(3);
+        deltas
     }
 }
 

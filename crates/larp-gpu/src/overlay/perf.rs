@@ -11,19 +11,25 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// The panel's size: off, small or medium.
+/// The panel's size/detail level: off, mini, fps, frame timing, full, or ultra.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
     Off = 0,
     Small = 1,
-    Medium = 2,
+    Fps = 2,
+    Large = 3,
+    Medium = 4,
+    Ultra = 5,
 }
 
 impl Size {
     pub fn of(n: u32) -> Size {
-        match n % 3 {
+        match n % 6 {
             1 => Size::Small,
-            2 => Size::Medium,
+            2 => Size::Fps,
+            3 => Size::Large,
+            4 => Size::Medium,
+            5 => Size::Ultra,
             _ => Size::Off,
         }
     }
@@ -42,14 +48,18 @@ fn toggles() -> u32 {
     }
     let start = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
         "" | "0" | "off" => Size::Off,
-        "mini" | "small" => Size::Small,
-        _ => Size::Medium,
+        "mini" | "small" | "minimal" => Size::Small,
+        "fps" => Size::Fps,
+        "frame_timing" | "timing" | "large" | "wide" => Size::Large,
+        "full" | "medium" => Size::Medium,
+        "ultra" => Size::Ultra,
+        _ => Size::Off,
     };
     let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
 
-/// The panel's size now.
+/// The panel's size now (read from `LARP_PERF_OVERLAY`: `off`, `minimal`/`small`, `large`/`medium`/`full`).
 pub fn size() -> Size {
     Size::of(toggles())
 }
@@ -63,7 +73,7 @@ pub(super) fn busy() -> Option<f32> {
 /// Whether F9 is held, as last seen.
 static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// F9 seen held or not (by the title's input or by [`poll_key`]): a press shows the next size.
+/// F9 seen held or not: a press cycles the native overlay size.
 pub fn key(held: bool) {
     if HELD.swap(held, Ordering::AcqRel) != held && held {
         toggle();
@@ -109,7 +119,7 @@ pub fn toggle() {
 /// Shows the panel at `size` from now on (the settings menu): as F9 would after enough presses.
 pub fn set_size(size: Size) {
     let t = toggles();
-    let ahead = (size as u32 + 3 - t % 3) % 3;
+    let ahead = (size as u32 + 6 - t % 6) % 6;
     if ahead == 0 {
         return;
     }
@@ -154,9 +164,86 @@ pub(crate) fn second(busy_percent: Option<f64>) {
     BUSY.store((busy_percent.unwrap_or(f64::NAN) as f32).to_bits(), Ordering::Relaxed);
 }
 
+static LIVE_SETTING_HOOK: std::sync::OnceLock<fn(&str, &str)> = std::sync::OnceLock::new();
+
+/// Registers a callback (from `larp-hle::settings`) to apply live `settings.ini`
+/// changes sent via `.hw_live.cmd` by the native `HEATWAVE` Pause Menu page.
+pub fn set_live_setting_hook(f: fn(&str, &str)) {
+    let _ = LIVE_SETTING_HOOK.set(f);
+}
+
+fn poll_live_cmd() {
+    static LAST_CMD: AtomicU64 = AtomicU64::new(0);
+    static START_CMD: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = START_CMD.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let last = LAST_CMD.load(Ordering::Relaxed);
+    if last != 0 && now - last < 50 {
+        return;
+    }
+    LAST_CMD.store(now, Ordering::Relaxed);
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(dir) = exe.parent() else { return };
+    let path = dir.join(".hw_live.cmd");
+    if !path.exists() {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let _ = std::fs::remove_file(&path);
+    let mut repaint = false;
+    for line in text.lines() {
+        let Some((k, v)) = line.trim().split_once('=') else { continue };
+        let k = k.trim().to_ascii_lowercase();
+        let v = v.trim();
+        match k.as_str() {
+            "perf_overlay_type" | "overlay" => {
+                let sz = match v.to_ascii_lowercase().as_str() {
+                    "mini" | "small" | "minimal" => Size::Small,
+                    "fps" => Size::Fps,
+                    "frame_timing" | "timing" | "large" | "wide" => Size::Large,
+                    "full" | "medium" => Size::Medium,
+                    "ultra" => Size::Ultra,
+                    _ => Size::Off,
+                };
+                set_size(sz);
+                repaint = true;
+            }
+            "perf_overlay_corner" | "corner" => {
+                super::panels::set("panel_corner", v);
+                repaint = true;
+            }
+            "perf_overlay_scale" | "scale" => {
+                super::panels::set("panel_scale", v);
+                repaint = true;
+            }
+            "perf_overlay_opacity" | "opacity" => {
+                super::panels::set("panel_opacity", v);
+                repaint = true;
+            }
+            "perf_overlay_fg_opacity" | "fg_opacity" => {
+                super::panels::set("panel_fg_opacity", v);
+                repaint = true;
+            }
+            "display_mode" => {
+                let borderless = !v.eq_ignore_ascii_case("windowed");
+                let _ = crate::set_borderless(borderless);
+            }
+            other => {
+                if let Some(hook) = LIVE_SETTING_HOOK.get() {
+                    hook(other, v);
+                }
+            }
+        }
+    }
+    if repaint {
+        let cur = size();
+        super::painted::sized(cur);
+    }
+}
+
 /// One of the title's frames reached the host's present (on either path).
 pub(crate) fn frame() {
     poll_key();
+    poll_live_cmd();
     if size() != Size::Off {
         super::painted::frame(PRESENTS.load(Ordering::Relaxed));
     }

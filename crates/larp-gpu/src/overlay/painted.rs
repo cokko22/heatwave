@@ -5,8 +5,10 @@
 
 mod canvas;
 mod full;
+mod large;
 mod paint;
 mod small;
+mod telemetry;
 mod vitals;
 
 use std::collections::VecDeque;
@@ -116,6 +118,17 @@ impl Recorder {
         let screen = (presents - presents0) as f64 / secs;
         self.counts = (presents, now, 0);
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
+        let (p50_ms, p95_ms, p99_ms) = if self.minute.len() >= 10 {
+            let mut sorted: Vec<f32> = self.minute.iter().map(|f| f.1).collect();
+            sorted.sort_unstable_by(|a, b| a.total_cmp(b));
+            let pct = |q: f32| -> f64 {
+                let idx = ((sorted.len() - 1) as f32 * q).round() as usize;
+                f64::from(sorted[idx.min(sorted.len() - 1)])
+            };
+            (pct(0.50), pct(0.95), pct(0.99))
+        } else {
+            (0.0, 0.0, 0.0)
+        };
         let spent: f64 = self.minute.iter().map(|f| f64::from(f.1)).sum();
         let avg_fps = if spent > 0.0 { self.minute.len() as f64 * 1000.0 / spent } else { 0.0 };
         let (mut times, _, amd, streamline) = super::perf::generation();
@@ -139,7 +152,11 @@ impl Recorder {
             low01_fps: lows.map_or(0.0, |[_, ms, _]| 1000.0 / f64::from(ms)),
             avg_fps,
             worst_ms: lows.map_or(0.0, |[_, _, ms]| f64::from(ms)),
-            times: if size == super::perf::Size::Medium {
+            p50_ms,
+            p95_ms,
+            p99_ms,
+            frame_count: presents,
+            times: if matches!(size, super::perf::Size::Large | super::perf::Size::Medium | super::perf::Size::Ultra) {
                 let from = self.minute.partition_point(|f| now - f.0 > LINE_MS);
                 self.minute.range(from..).map(|f| f.1).collect()
             } else {
@@ -183,8 +200,92 @@ fn painter() -> Sender<Snapshot> {
     to
 }
 
+fn ease_out_back(t: f32) -> f32 {
+    let c1 = 1.25_f32;
+    let c3 = c1 + 1.0;
+    let tm = t - 1.0;
+    1.0 + c3 * tm * tm * tm + c1 * tm * tm
+}
+
+/// Renders a single clean glass card (`cur_w x cur_h`, `cur_r`) with ONE background shade,
+/// ONE rim border, and the unshaded `target_fg` content blended smoothly inside it — no
+/// double-card, no double-shading, no empty box pop-in.
+fn morph_shape_frame(
+    target_fg: &canvas::Canvas,
+    cur_w: u32,
+    cur_h: u32,
+    cur_r: f32,
+    content_alpha: f32,
+    strength: f32,
+) -> Vec<[u8; 4]> {
+    let w = cur_w.max(8);
+    let h = cur_h.max(8);
+    let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
+    if strength > 0.0 {
+        shade(&mut px, w, |_| strength);
+    }
+
+    // Center-blend only the unshaded foreground pixels (text, bars, graphs) onto the single card.
+    let ca = content_alpha.clamp(0.0, 1.0);
+    if ca > 0.01 {
+        let ox = (w as i32 - target_fg.w as i32) / 2;
+        let oy = (h as i32 - target_fg.h as i32) / 2;
+        for y in 0..h {
+            let ty = y as i32 - oy;
+            if ty < 0 || ty >= target_fg.h as i32 {
+                continue;
+            }
+            for x in 0..w {
+                let tx = x as i32 - ox;
+                if tx < 0 || tx >= target_fg.w as i32 {
+                    continue;
+                }
+                let si = (ty as usize * target_fg.w as usize + tx as usize) * 4;
+                let di = (y as usize * w as usize + x as usize) * 4;
+                let src_a = target_fg.px[si + 3];
+                if src_a == 0 {
+                    continue;
+                }
+                let sa = (f32::from(src_a) / 255.0) * ca;
+                let inv = 1.0 - sa;
+                for c in 0..3 {
+                    let v = f32::from(target_fg.px[si + c]) * ca + f32::from(px[di + c]) * inv;
+                    px[di + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+                let da = (f32::from(px[di + 3]) / 255.0) * inv + sa;
+                px[di + 3] = (da * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    draw_border(&mut px, w, h, cur_r, [255, 255, 255], 0.22);
+    round_corners(&mut px, w, h, cur_r);
+    straight(&px)
+}
+
+fn radius_for(size: super::perf::Size, h: u32, k: f32) -> f32 {
+    match size {
+        super::perf::Size::Medium | super::perf::Size::Ultra => 12.0 * k,
+        super::perf::Size::Large | super::perf::Size::Fps => 10.0 * k,
+        _ => (h as f32 / 2.0).min(14.0 * k),
+    }
+}
+
+fn bg_strength() -> f32 {
+    let mode = super::panels::glass_mode();
+    let op = super::panels::opacity();
+    if op <= 0.005 {
+        0.0
+    } else if mode == "solid" {
+        0.96
+    } else {
+        (op * 0.92).clamp(0.0, 0.96)
+    }
+}
+
 fn paint_loop(from: Receiver<Snapshot>) {
     let mut meter = vitals::Meter::new();
+    let mut last_size: Option<super::perf::Size> = None;
+    let mut last_geom: Option<(u32, u32, f32)> = None;
     while let Ok(mut s) = from.recv() {
         // Only the newest.
         while let Ok(newer) = from.try_recv() {
@@ -193,10 +294,51 @@ fn paint_loop(from: Receiver<Snapshot>) {
         if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             continue;
         }
-        if s.size == super::perf::Size::Medium {
-            s.vitals = meter.read();
+        if s.size == super::perf::Size::Medium || s.size == super::perf::Size::Large || s.size == super::perf::Size::Fps || s.size == super::perf::Size::Ultra {
+            s.vitals = meter.read(s.size == super::perf::Size::Ultra);
         }
-        let canvas = picture(&s);
+        let fg_canvas = foreground(&s);
+        let strength = bg_strength();
+        let target_r = radius_for(s.size, fg_canvas.h, fg_canvas.k);
+        let size_changed = last_size != Some(s.size);
+        let prev_geom = last_geom;
+        last_size = Some(s.size);
+        last_geom = Some((fg_canvas.w, fg_canvas.h, target_r));
+
+        // Real-time bouncy shape morph when switching overlay types in-game.
+        if size_changed {
+            let (sw, sh, sr) = prev_geom.unwrap_or((
+                ((fg_canvas.w as f32) * 0.72).round().max(32.0) as u32,
+                ((fg_canvas.h as f32) * 0.72).round().max(24.0) as u32,
+                target_r,
+            ));
+            let morph_start = Instant::now();
+            let morph_dur = Duration::from_millis(280);
+            loop {
+                let elapsed = morph_start.elapsed();
+                if elapsed >= morph_dur {
+                    break;
+                }
+                let t = (elapsed.as_secs_f32() / morph_dur.as_secs_f32()).clamp(0.0, 1.0);
+                let e = ease_out_back(t);
+                let cur_w = (sw as f32 + (fg_canvas.w as f32 - sw as f32) * e).round().max(24.0) as u32;
+                let cur_h = (sh as f32 + (fg_canvas.h as f32 - sh as f32) * e).round().max(20.0) as u32;
+                let cur_r = (sr + (target_r - sr) * e).max(4.0);
+                // Reveal content smoothly right as the card begins settling (no empty box flash).
+                let ca = ((t - 0.08) / 0.70).clamp(0.0, 1.0);
+                let ca_eased = 1.0 - (1.0 - ca).powi(3);
+                let frame = Arc::new((cur_w, cur_h, morph_shape_frame(&fg_canvas, cur_w, cur_h, cur_r, ca_eased, strength)));
+                let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
+                if held.is_none() || super::perf::size() != s.size {
+                    break;
+                }
+                super::show_painted_in_corner(shows(frame));
+                drop(held);
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        }
+
+        let canvas = finish_card(fg_canvas, strength, target_r);
         let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.
@@ -207,13 +349,113 @@ fn paint_loop(from: Receiver<Snapshot>) {
     }
 }
 
-/// The panel of `s`, with its background.
-fn picture(s: &Snapshot) -> canvas::Canvas {
-    // (More solid than the setting's own share, so that light letters read; still none at 0 %.)
-    let strength = 0.96 * super::panels::opacity().powf(0.35);
-    let mut canvas = if s.size == super::perf::Size::Medium { full::paint(s, s.height) } else { small::paint(s, s.height) };
-    shade(&mut canvas.px, canvas.w, |_| strength);
+/// Paints only the unshaded foreground content (text, bars, graphs) with Overlay Opacity applied.
+fn foreground(s: &Snapshot) -> canvas::Canvas {
+    let fg = if s.size == super::perf::Size::Ultra {
+        super::panels::fg_opacity().min(0.95)
+    } else {
+        super::panels::fg_opacity()
+    };
+    let mut canvas = match s.size {
+        super::perf::Size::Small => small::paint(s, s.height),
+        super::perf::Size::Fps => telemetry::paint_fps(s, s.height),
+        super::perf::Size::Large => telemetry::paint_frame_timing(s, s.height),
+        super::perf::Size::Medium => telemetry::paint_full(s, s.height),
+        super::perf::Size::Ultra => telemetry::paint_ultra(s, s.height),
+        super::perf::Size::Off => small::paint(s, s.height),
+    };
+    if fg < 0.995 {
+        for p in canvas.px.chunks_exact_mut(4) {
+            for c in 0..4 {
+                p[c] = (f32::from(p[c]) * fg).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
     canvas
+}
+
+/// Applies the single background shade, crisp rim border, and rounded corners onto `canvas`.
+fn finish_card(mut canvas: canvas::Canvas, strength: f32, r: f32) -> canvas::Canvas {
+    if strength > 0.0 {
+        shade(&mut canvas.px, canvas.w, |_| strength);
+    }
+    draw_border(&mut canvas.px, canvas.w, canvas.h, r, [255, 255, 255], 0.22);
+    round_corners(&mut canvas.px, canvas.w, canvas.h, r);
+    canvas
+}
+
+/// The panel of `s`, with its glassy background (0% = pure transparent!), independent fg opacity,
+/// crisp subtle border outline, and smooth rounded corners.
+#[cfg(test)]
+fn picture(s: &Snapshot) -> canvas::Canvas {
+    let fg = foreground(s);
+    let r = radius_for(s.size, fg.h, fg.k);
+    finish_card(fg, bg_strength(), r)
+}
+
+/// Draws a razor-thin rounded glass rim border around the panel (keeps 0% background readable).
+fn draw_border(px: &mut [u8], w: u32, h: u32, radius: f32, rgb: [u8; 3], alpha: f32) {
+    if w < 4 || h < 4 {
+        return;
+    }
+    let wf = w as f32;
+    let hf = h as f32;
+    let r = radius.min(wf * 0.5).min(hf * 0.5);
+    for y in 0..h {
+        let yf = y as f32 + 0.5;
+        let dy = if yf < r { r - yf } else if yf > hf - r { yf - (hf - r) } else { 0.0 };
+        for x in 0..w {
+            let xf = x as f32 + 0.5;
+            let dx = if xf < r { r - xf } else if xf > wf - r { xf - (wf - r) } else { 0.0 };
+            let dist = if dx > 0.0 || dy > 0.0 {
+                (dx * dx + dy * dy).sqrt() - r
+            } else {
+                let edge = xf.min(wf - xf).min(yf).min(hf - yf);
+                -edge
+            };
+            if dist >= -1.2 && dist <= 0.2 {
+                let i = ((y * w + x) * 4) as usize;
+                let inv = 1.0 - alpha;
+                px[i] = (f32::from(px[i]) * inv + f32::from(rgb[0]) * alpha).round().min(255.0) as u8;
+                px[i + 1] = (f32::from(px[i + 1]) * inv + f32::from(rgb[1]) * alpha).round().min(255.0) as u8;
+                px[i + 2] = (f32::from(px[i + 2]) * inv + f32::from(rgb[2]) * alpha).round().min(255.0) as u8;
+                px[i + 3] = (f32::from(px[i + 3]) * inv + 255.0 * alpha).round().min(255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Smoothly rounds the corners of a premultiplied RGBA picture with a subtle frosted edge highlight.
+fn round_corners(px: &mut [u8], w: u32, h: u32, radius: f32) {
+    if w == 0 || h == 0 || radius <= 0.5 {
+        return;
+    }
+    let wf = w as f32;
+    let hf = h as f32;
+    let r = radius.min(wf * 0.5).min(hf * 0.5);
+    for y in 0..h {
+        let yf = y as f32 + 0.5;
+        let dy = if yf < r { r - yf } else if yf > hf - r { yf - (hf - r) } else { 0.0 };
+        for x in 0..w {
+            let xf = x as f32 + 0.5;
+            let dx = if xf < r { r - xf } else if xf > wf - r { xf - (wf - r) } else { 0.0 };
+            let d = (dx * dx + dy * dy).sqrt();
+            let idx = ((y * w + x) * 4) as usize;
+            if d > r + 0.7 {
+                px[idx] = 0;
+                px[idx + 1] = 0;
+                px[idx + 2] = 0;
+                px[idx + 3] = 0;
+            } else if d > r - 0.7 {
+                let cov = ((r + 0.7) - d) / 1.4;
+                let cov = cov.clamp(0.0, 1.0);
+                px[idx] = (f32::from(px[idx]) * cov).round() as u8;
+                px[idx + 1] = (f32::from(px[idx + 1]) * cov).round() as u8;
+                px[idx + 2] = (f32::from(px[idx + 2]) * cov).round() as u8;
+                px[idx + 3] = (f32::from(px[idx + 3]) * cov).round() as u8;
+            }
+        }
+    }
 }
 
 /// The background's colour gradient under a premultiplied picture `w` wide, `strength(row)` (0 to
@@ -322,6 +564,10 @@ mod tests {
                 low01_fps: 24.0,
                 avg_fps: 43.0,
                 worst_ms: 58.0,
+                p50_ms: 21.5,
+                p95_ms: 24.8,
+                p99_ms: 36.2,
+                frame_count: 1234,
                 times: (0..460).map(|i| 21.0 + 2.5 * (i as f32 * 0.21).sin() + (i * 37 % 11) as f32 * 0.25 + if i % 170 == 120 { 21.0 } else { 0.0 }).collect(),
                 generation: (0, false),
                 screen_fps: 46.0,
@@ -345,6 +591,11 @@ mod tests {
                     compiling: 14,
                     vram: Some((6 << 30, 7270 << 20)),
                     ram: Some((30 << 30, 32 << 30)),
+                    vram_pools: [0; 9],
+                    rt_on: false,
+                    build: "d3709fb9".to_owned(),
+                    cpu_cores: 12,
+                    top_threads: Vec::new(),
                 },
             };
             let canvas = picture(&s);

@@ -33,21 +33,22 @@ const REPEAT_EVERY: Duration = Duration::from_millis(90);
 /// The longest the title's input stays held after the menu closes.
 const SWALLOW_AT_MOST: Duration = Duration::from_millis(750);
 
-const COLUMNS: u16 = 76;
+pub(super) const COLUMNS: u16 = 76;
 /// Options shown at once; the list scrolls past them.
-const VISIBLE: usize = 14;
-const LABEL_AT: u16 = 2;
-const VALUE_AT: u16 = 34;
-const WHEN_AT: u16 = 60;
+pub(super) const VISIBLE: usize = 14;
+pub(super) const LABEL_AT: u16 = 2;
+pub(super) const VALUE_AT: u16 = 34;
+pub(super) const WHEN_AT: u16 = 60;
 /// Rows of the selected option's description.
-const ABOUT_ROWS: usize = 2;
+pub(super) const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
-const EFFECT_ROWS: usize = 2;
+pub(super) const EFFECT_ROWS: usize = 2;
 
-const PAGE_COUNT: usize = 3;
+pub(super) const PAGE_COUNT: usize = 4;
 const TAB_PICTURE: usize = 0;
 const TAB_CONTROLS: usize = 1;
 const TAB_UNTESTED: usize = 2;
+pub(super) const TAB_MODS: usize = 3;
 
 /// Look sensitivity multiplier presets offered in `F10 -> Controls`.
 const SENS_STEPS: &[f32] = &[
@@ -95,13 +96,13 @@ struct Rebind {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
-    page: usize,
+    pub(super) page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; PAGE_COUNT],
-    top: [usize; PAGE_COUNT],
+    pub(super) cursor: [usize; PAGE_COUNT],
+    pub(super) top: [usize; PAGE_COUNT],
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default on settings pages).
-    edit: Option<usize>,
+    pub(super) edit: Option<usize>,
     /// While waiting for the user to press a key to rebind.
     rebind: Option<Rebind>,
     /// Ignore navigation keys until all keys are released after a rebind finishes.
@@ -431,7 +432,7 @@ pub(super) fn close(s: &mut State) {
     overlay::hide();
 }
 
-fn keep_cursor_in_view(s: &mut State) {
+pub(super) fn keep_cursor_in_view(s: &mut State) {
     let page = s.menu.page;
     let at = s.menu.cursor[page];
     let top = &mut s.menu.top[page];
@@ -446,6 +447,10 @@ fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
     if page == TAB_CONTROLS {
         act_on_controls(s, act);
+        return;
+    }
+    if page == TAB_MODS {
+        super::mods_menu::act_on_mods(s, act);
         return;
     }
     let list = on_page(s, page);
@@ -783,7 +788,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
     let mut col = 0usize;
     let mut is_first_word = true;
@@ -832,7 +837,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
+pub(super) fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
     Span {
         column,
         text: text.into(),
@@ -840,11 +845,11 @@ fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
     }
 }
 
-fn row(band: Band, spans: Vec<Span>) -> Row {
+pub(super) fn row(band: Band, spans: Vec<Span>) -> Row {
     Row { band, spans }
 }
 
-fn rule() -> Row {
+pub(super) fn rule() -> Row {
     row(Band::Rule, Vec::new())
 }
 
@@ -866,12 +871,13 @@ pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
     larp_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
-fn title_row(page: usize) -> Row {
+pub(super) fn title_row(page: usize) -> Row {
     let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
     let page_names = [
         larp_core::i18n::text("menu.page.picture"),
         larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
         larp_core::i18n::text("menu.page.untested"),
+        larp_core::i18n::lookup("menu.page.mods").unwrap_or("Mods"),
     ];
     let tabs_width: u16 = page_names
         .iter()
@@ -1101,6 +1107,10 @@ fn show(s: &State) {
     let page = s.menu.page;
     if page == TAB_CONTROLS {
         show_controls(s);
+        return;
+    }
+    if page == TAB_MODS {
+        super::mods_menu::show_mods(s);
         return;
     }
     let list = on_page(s, page);
