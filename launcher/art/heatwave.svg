@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Frosted dark glass squircle fill -->
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#272D36"/>
+      <stop offset="48%" stop-color="#191D24"/>
+      <stop offset="100%" stop-color="#12141B"/>
+    </linearGradient>
+
+    <!-- Soft top-edge glass reflection -->
+    <radialGradient id="glassSheen" cx="50%" cy="18%" r="72%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Luminous cyan-to-violet-to-magenta rim border -->
+    <linearGradient id="rimGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#5CF2DC"/>
+      <stop offset="35%" stop-color="#69B7FF"/>
+      <stop offset="68%" stop-color="#9A7BFF"/>
+      <stop offset="100%" stop-color="#D44DFF"/>
+    </linearGradient>
+
+    <!-- Sunset disk gradient (golden yellow -> warm orange -> coral pink) -->
+    <linearGradient id="sunGrad" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFD44D"/>
+      <stop offset="48%" stop-color="#FF9647"/>
+      <stop offset="100%" stop-color="#FF5F7A"/>
+    </linearGradient>
+
+    <!-- Electric turquoise wave ribbon gradient -->
+    <linearGradient id="cyanWaveGrad" x1="0" y1="0" x2="1" y2="0.3">
+      <stop offset="0%" stop-color="#3FE6CA"/>
+      <stop offset="55%" stop-color="#2DD9BE"/>
+      <stop offset="100%" stop-color="#3AD8D0"/>
+    </linearGradient>
+
+    <!-- Vibrant violet-magenta bottom wave gradient -->
+    <linearGradient id="purpleWaveGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#A64DFF"/>
+      <stop offset="55%" stop-color="#B93DFF"/>
+      <stop offset="100%" stop-color="#D43EFF"/>
+    </linearGradient>
+
+    <!-- Subtle inner bloom glow behind the emblem -->
+    <radialGradient id="sunGlow" cx="50%" cy="40%" r="42%">
+      <stop offset="0%" stop-color="#FF934F" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#FF934F" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cyanGlow" cx="50%" cy="58%" r="36%">
+      <stop offset="0%" stop-color="#32E2C7" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#32E2C7" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="purpleGlow" cx="50%" cy="72%" r="32%">
+      <stop offset="0%" stop-color="#B93DFF" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#B93DFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Emblem circular clip -->
+    <clipPath id="emblemCircle">
+      <circle cx="512" cy="512" r="326"/>
+    </clipPath>
+
+    <!-- Soft SVG drop glow for crisp vector fidelity -->
+    <filter id="softGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="20" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Outer frosted dark glass squircle (transparent outside) -->
+  <rect x="32" y="32" width="960" height="960" rx="228" ry="228" fill="url(#bgGrad)"/>
+  <rect x="32" y="32" width="960" height="960" rx="228" ry="228" fill="url(#glassSheen)"/>
+
+  <!-- Ambient colored glow behind sun and waves -->
+  <circle cx="512" cy="430" r="360" fill="url(#sunGlow)"/>
+  <circle cx="512" cy="585" r="330" fill="url(#cyanGlow)"/>
+  <circle cx="512" cy="690" r="290" fill="url(#purpleGlow)"/>
+
+  <!-- Circular sun + layered wave emblem -->
+  <g clip-path="url(#emblemCircle)" filter="url(#softGlow)">
+    <!-- Sunset upper body -->
+    <path d="M 160,160 L 864,160 L 864,578 C 745,626 620,578 512,530 C 404,482 280,470 160,538 Z"
+          fill="url(#sunGrad)"/>
+
+    <!-- Electric cyan wave ribbon -->
+    <path d="M 160,574 C 280,506 404,518 512,566 C 620,614 745,662 864,614
+             L 864,698 C 745,746 620,698 512,650 C 404,602 280,590 160,658 Z"
+          fill="url(#cyanWaveGrad)"/>
+
+    <!-- Vibrant violet-magenta lower wave -->
+    <path d="M 160,694 C 280,626 404,638 512,686 C 620,734 745,782 864,734
+             L 864,880 L 160,880 Z"
+          fill="url(#purpleWaveGrad)"/>
+  </g>
+
+  <!-- Crisp vector rim border matching the reference -->
+  <rect x="38" y="38" width="948" height="948" rx="222" ry="222"
+        fill="none" stroke="url(#rimGrad)" stroke-width="14" stroke-opacity="0.96"/>
+</svg>

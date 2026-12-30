@@ -3040,7 +3040,7 @@ pub fn first_person(blake3_hex: &str, base: usize) {
         )
     } {
         Ok(()) => {
-            tracing::debug!(
+            tracing::info!(
                 "hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)",
                 f.rva
             );

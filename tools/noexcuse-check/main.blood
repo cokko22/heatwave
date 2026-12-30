@@ -1,0 +1,89 @@
+// Validates bin/fsr/rdna3_mlfg.ini managed by Heatwave's NoExcuse-FG integration:
+// ensures overlay stays disabled, enums are valid, and Heatwave hotkeys (F9/F10/F7) stay safe.
+
+fn valid_mode(v: str) -> bool {
+    let u = v.trim()
+    u == "AUTO" || u == "DFG" || u == "2" || u == "3" || u == "4" || u == "5" || u == "6"
+}
+
+fn valid_queuecut(v: str) -> bool {
+    let u = v.trim()
+    u == "Off" || u == "Auto" || u == "Conservative" || u == "Aggressive" ||
+    u == "0" || u == "1" || u == "2" || u == "3"
+}
+
+fn valid_vrr_cap(v: str) -> bool {
+    let u = v.trim()
+    u == "0" || u == "1" || u == "2"
+}
+
+fn valid_rdna2_profile(v: str) -> bool {
+    let u = v.trim()
+    u == "0" || u == "1" || u == "2" || u == "3"
+}
+
+fn valid_neural_scale(v: str) -> bool {
+    let u = v.trim()
+    u == "0" || u == "50" || u == "75" || u == "100"
+}
+
+pub fn validate_ini(text: str) -> u64 {
+    let errors: u64 = 0
+    for line in text.lines() {
+        let t = line.trim()
+        if (t.is_empty() || t.starts_with(";") || t.starts_with("#") || t.starts_with("[")) {
+            continue
+        }
+        let parts = t.split("=")
+        if (parts.len() != 2) {
+            errors += 1
+            continue
+        }
+        let k = parts[0].trim()
+        let v = parts[1].trim()
+        if (k == "FpsCounter" && v != "0") { errors += 1 }
+        if (k == "BlockInputInMenu" && v != "0") { errors += 1 }
+        if (k == "DebugPacingLines" && v != "0") { errors += 1 }
+        if (k == "MenuKey" && v != "0") { errors += 1 }
+        if (k == "FrameGenMode" && !valid_mode(v)) { errors += 1 }
+        if (k == "QueueCut" && !valid_queuecut(v)) { errors += 1 }
+        if (k == "AutoVrrCap" && !valid_vrr_cap(v)) { errors += 1 }
+        if (k == "RDNA2Int8" && !valid_rdna2_profile(v)) { errors += 1 }
+        if (k == "NeuralScale" && !valid_neural_scale(v)) { errors += 1 }
+    }
+    errors
+}
+
+test "clean overlay-off ini passes" {
+    let sample = "[Settings]\nFrameGenMode=AUTO\nQueueCut=Auto\nAutoVrrCap=1\nRDNA2Int8=3\nNeuralScale=0\nFpsCounter=0\nBlockInputInMenu=0\nDebugPacingLines=0\nMenuKey=0\n"
+    assert validate_ini(sample) == 0
+}
+
+test "enabled overlay is rejected" {
+    let bad = "[Settings]\nFpsCounter=1\nMenuKey=Home\n"
+    assert validate_ini(bad) == 2
+}
+
+test "invalid mode and queuecut rejected" {
+    let bad = "[Settings]\nFrameGenMode=9\nQueueCut=Turbo\n"
+    assert validate_ini(bad) == 2
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if (args.len() == 0) {
+            std.sys.Stdio.write_out("noexcuse-check: pass path to rdna3_mlfg.ini\n")?
+            return 1
+        }
+        let text = std.sys.Fs.read_text(args[0].clone())?
+        let errs = validate_ini(text)
+        if (errs == 0) {
+            std.sys.Stdio.write_out("noexcuse-check: OK (0 errors, overlay OFF verified)\n")?
+            0
+        } else {
+            std.sys.Stdio.write_out("noexcuse-check: FAIL ($errs error(s))\n")?
+            1
+        }
+    }
+}

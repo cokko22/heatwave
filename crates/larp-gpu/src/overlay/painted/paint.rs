@@ -13,7 +13,13 @@ pub(super) struct Snapshot {
     /// The last minute: its mean rate and its longest frame.
     pub(super) avg_fps: f64,
     pub(super) worst_ms: f64,
-    /// The last [`super::LINE_MS`] of frames' times (ms), oldest first, for the full panel's line.
+    /// Frame time percentiles (ms) from the last minute: p50, p95, p99.
+    pub(super) p50_ms: f64,
+    pub(super) p95_ms: f64,
+    pub(super) p99_ms: f64,
+    /// Total swap chain presents so far (for `FRAME xxxxxx` footer).
+    pub(super) frame_count: u64,
+    /// The last [`super::LINE_MS`] of frames' times (ms), oldest first, for the frame-time graph.
     pub(super) times: Vec<f32>,
     /// Frame generation: frames shown for each of the title's (0: off), and whether it is AMD's.
     pub(super) generation: (u32, bool),
@@ -55,6 +61,17 @@ pub(super) struct Vitals {
     /// and the PC's (every program's).
     pub(super) vram: Option<(u64, u64)>,
     pub(super) ram: Option<(u64, u64)>,
+    /// Real GPU memory breakdown from `crate::hostmem::now()` (Card place).
+    /// `[images, title, host, streamed_tex, rt_bvh, render_targets, buffers, other, device_total]`
+    pub(super) vram_pools: [u64; 9],
+    /// Whether ray tracing allocation is active.
+    pub(super) rt_on: bool,
+    /// Build hash shown in `DISPLAY`.
+    pub(super) build: String,
+    /// Number of logical CPU cores (for multi-core `Process` % in Ultra).
+    pub(super) cpu_cores: u32,
+    /// Top 3 threads `(tid, pct)` sampled only in Ultra.
+    pub(super) top_threads: Vec<(u32, f32)>,
 }
 
 // Heatwave's palette (sRGB 0..255), on its dark ground (`panels::COLOURS`).

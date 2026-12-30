@@ -41,8 +41,58 @@ pub const COLOURS: [(&str, [[f32; 3]; 4]); 11] = [
     ("midnight", [[10.0, 12.0, 30.0], [26.0, 30.0, 64.0], [6.0, 8.0, 22.0], [14.0, 16.0, 38.0]]),
 ];
 
-/// The background's colour at its corners.
+fn parse_hex_rgb(s: &str) -> Option<[f32; 3]> {
+    let h = s.trim().trim_start_matches('#');
+    if h.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some([f32::from(r), f32::from(g), f32::from(b)])
+}
+
+pub fn accent_rgb() -> [u8; 3] {
+    if let Some(hex) = var("perf_color").and_then(|v| parse_hex_rgb(&v)) {
+        return [hex[0].round() as u8, hex[1].round() as u8, hex[2].round() as u8];
+    }
+    [226, 249, 201]
+}
+
+pub fn glass_mode() -> String {
+    var("perf_glass").unwrap_or_else(|| "colorful".to_owned()).trim().to_ascii_lowercase()
+}
+
+/// The background's colour at its corners (supports `LARP_PERF_GLASS` + `LARP_PERF_COLOR` hex).
 pub fn background() -> [[f32; 3]; 4] {
+    let mode = glass_mode();
+    if let Some(ac) = var("perf_color").and_then(|v| parse_hex_rgb(&v)) {
+        if mode == "dark" {
+            return [
+                [26.0, 22.0, 40.0],
+                [36.0, 30.0, 52.0],
+                [14.0, 12.0, 24.0],
+                [20.0, 16.0, 34.0],
+            ];
+        }
+        if mode == "solid" {
+            return [
+                [22.0, 18.0, 34.0],
+                [26.0, 22.0, 38.0],
+                [18.0, 15.0, 28.0],
+                [22.0, 18.0, 34.0],
+            ];
+        }
+        // Colorful frosted glass gradient shifted smoothly from user's picked color
+        let r2 = (ac[0] * 0.65 + 90.0).min(255.0);
+        let g2 = (ac[1] * 0.72 + 72.0).min(255.0);
+        let b2 = (ac[2] * 0.85 + 65.0).min(255.0);
+        let tl = [(ac[0] * 0.44 + 28.0).min(255.0), (ac[1] * 0.36 + 22.0).min(255.0), (ac[2] * 0.44 + 34.0).min(255.0)];
+        let tr = [(ac[0] * 0.28 + 22.0).min(255.0), (ac[1] * 0.24 + 18.0).min(255.0), (ac[2] * 0.32 + 30.0).min(255.0)];
+        let bl = [(ac[0] * 0.24 + 18.0).min(255.0), (ac[1] * 0.20 + 14.0).min(255.0), (ac[2] * 0.28 + 26.0).min(255.0)];
+        let br = [(r2 * 0.28 + 16.0).min(255.0), (g2 * 0.24 + 14.0).min(255.0), (b2 * 0.34 + 24.0).min(255.0)];
+        return [tl, tr, bl, br];
+    }
     let mut i = COLOUR.load(Ordering::Relaxed);
     if i == u8::MAX {
         let wanted = var("panel_color").unwrap_or_default();
@@ -58,10 +108,12 @@ fn var(key: &str) -> Option<String> {
 }
 
 fn corner_of(value: &str) -> u8 {
-    match value.trim() {
+    match value.trim().to_ascii_lowercase().as_str() {
         "top-right" | "right" => 1,
         "bottom-left" => 2,
         "bottom-right" => 3,
+        "top-center" => 4,
+        "bottom-center" => 6,
         _ => 0,
     }
 }
@@ -96,18 +148,34 @@ pub fn shows(part: Part) -> bool {
 pub fn sides() -> (bool, bool) {
     let mut c = CORNER.load(Ordering::Relaxed);
     if c == u8::MAX {
-        c = corner_of(&var("panel_corner").unwrap_or_default());
+        let raw = var("perf_corner").or_else(|| var("panel_corner")).unwrap_or_default();
+        c = corner_of(&raw);
         CORNER.store(c, Ordering::Relaxed);
     }
     (c & 1 != 0, c & 2 != 0)
 }
 
-/// The shade's strength behind the panels, 0 to 1.
+/// The shade's strength behind the panels, 0 to 1 (0% = fully transparent background).
 pub fn opacity() -> f32 {
     let mut p = OPACITY.load(Ordering::Relaxed);
     if p == u8::MAX {
-        p = var("panel_opacity").map_or(50, |v| opacity_of(&v));
+        p = var("perf_opacity").or_else(|| var("panel_opacity")).map_or(0, |v| opacity_of(&v));
         OPACITY.store(p, Ordering::Relaxed);
+    }
+    f32::from(p) / 100.0
+}
+
+/// The foreground (figures/bars) opacity in percent (`u8::MAX` unread).
+static FG_OPACITY: AtomicU8 = AtomicU8::new(u8::MAX);
+
+/// Foreground (figures/bars) opacity, 0.1 to 1.0 (read from `LARP_PERF_FG_OPACITY` or live cmd).
+pub fn fg_opacity() -> f32 {
+    let mut p = FG_OPACITY.load(Ordering::Relaxed);
+    if p == u8::MAX {
+        p = var("perf_fg_opacity")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(100, |v| v.clamp(10, 100) as u8);
+        FG_OPACITY.store(p, Ordering::Relaxed);
     }
     f32::from(p) / 100.0
 }
@@ -135,6 +203,7 @@ pub fn set(key: &str, value: &str) -> bool {
     match key {
         "panel_corner" => CORNER.store(corner_of(value), Ordering::Relaxed),
         "panel_opacity" => OPACITY.store(opacity_of(value), Ordering::Relaxed),
+        "panel_fg_opacity" => FG_OPACITY.store(value.trim().parse::<u32>().map_or(100, |v| v.clamp(10, 100)) as u8, Ordering::Relaxed),
         "panel_scale" => SCALE.store(value.trim().parse::<u32>().map_or(100, |v| v.clamp(50, 200)) as u8, Ordering::Relaxed),
         "panel_color" => COLOUR.store(COLOURS.iter().position(|c| c.0 == value.trim()).unwrap_or(0) as u8, Ordering::Relaxed),
         _ => {
@@ -150,9 +219,23 @@ pub fn set(key: &str, value: &str) -> bool {
 /// Where a box `(w, h)` goes in an output `(width, height)`: in the corner,
 /// `margin` from its edges (at the edge where it does not fit).
 pub(crate) fn place((w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
-    let (right, bottom) = sides();
+    let mut c = CORNER.load(Ordering::Relaxed);
+    if c == u8::MAX {
+        let raw = var("perf_corner").or_else(|| var("panel_corner")).unwrap_or_default();
+        c = corner_of(&raw);
+        CORNER.store(c, Ordering::Relaxed);
+    }
+    let center = c & 4 != 0;
+    let right = c & 1 != 0;
+    let bottom = c & 2 != 0;
     let (room_x, room_y) = (width.saturating_sub(w), height.saturating_sub(h));
-    let x = if right { room_x.saturating_sub(margin) } else { margin.min(room_x) };
+    let x = if center {
+        room_x / 2
+    } else if right {
+        room_x.saturating_sub(margin)
+    } else {
+        margin.min(room_x)
+    };
     let y = if bottom { room_y.saturating_sub(margin) } else { margin.min(room_y) };
     (x, y)
 }

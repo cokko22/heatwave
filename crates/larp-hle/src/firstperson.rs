@@ -20,7 +20,10 @@ static SAVED: AtomicU32 = AtomicU32::new(0);
 
 /// The option's value (`crate::settings`).
 pub fn set(on: bool) {
-    ON.store(on, Ordering::Release);
+    let prev = ON.swap(on, Ordering::Release);
+    if prev != on {
+        tracing::info!("first-person: set {prev} -> {on}");
+    }
 }
 
 pub fn on() -> bool {
@@ -35,19 +38,28 @@ pub fn on() -> bool {
 /// `mode` is the title's view mode, readable and writable, on the thread
 /// that selects the camera.
 pub unsafe fn selecting(mode: *mut u32) {
+    static CALLS: AtomicU32 = AtomicU32::new(0);
     // SAFETY: the caller's view mode.
     let now = unsafe { mode.read_unaligned() };
-    if on() {
+    let want = on();
+    let n = CALLS.fetch_add(1, Ordering::Relaxed);
+    if n < 5 {
+        tracing::info!("first-person: selecting call #{n}: mode={now} want={want}");
+    }
+    if want {
         if now != FIRST_PERSON {
             if !HELD.swap(true, Ordering::Relaxed) {
                 SAVED.store(now, Ordering::Relaxed);
+                tracing::info!("first-person: switched mode {now} -> {FIRST_PERSON} (saved {now})");
             }
             // SAFETY: as above.
             unsafe { mode.write_unaligned(FIRST_PERSON) };
         }
     } else if HELD.swap(false, Ordering::Relaxed) {
+        let saved = SAVED.load(Ordering::Relaxed);
+        tracing::info!("first-person: restored mode {now} -> {saved}");
         // SAFETY: as above.
-        unsafe { mode.write_unaligned(SAVED.load(Ordering::Relaxed)) };
+        unsafe { mode.write_unaligned(saved) };
     }
 }
 
